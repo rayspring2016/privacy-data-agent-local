@@ -5,6 +5,7 @@ from pathlib import Path
 
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.workbook_metadata import replace_workbook_metadata
+from privacy_data_agent.workbook_names import rename_xlsx_sheets
 
 
 def _replace_all(text: str, mapping: MappingFile) -> str:
@@ -71,6 +72,8 @@ def _restore_pptx(content: bytes, mapping: MappingFile) -> bytes:
 def _restore_xlsx(content: bytes, mapping: MappingFile) -> bytes:
     from openpyxl import load_workbook
 
+    content = rename_xlsx_sheets(content, {entry.token: entry.original for entry in mapping.entries
+                                         if entry.entity_type.value == 'worksheet'})
     workbook = load_workbook(BytesIO(content))
     preserve = workbook.calculation is not None and workbook.calculation.calcMode == "manual"
     cached = load_workbook(BytesIO(content), data_only=True, read_only=True) if preserve else None

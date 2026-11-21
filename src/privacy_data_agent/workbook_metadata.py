@@ -1,7 +1,7 @@
 """Text outside cells that must participate in masking and restoration."""
 
 
-def _replace_chart_text(node, replace, visited):
+def _replace_chart_text(node, replace, visited, replace_reference):
     if id(node) in visited or not hasattr(node, '__elements__'):
         return
     visited.add(id(node))
@@ -10,6 +10,11 @@ def _replace_chart_text(node, replace, visited):
         if field.startswith('_'):
             continue
         value = getattr(node, field, None)
+        if field == 'f' and isinstance(value, str) and replace_reference:
+            updated = replace_reference(value)
+            if updated != value:
+                setattr(node, field, updated)
+                continue
         if field == 'numCache' and value is not None:
             if any(replace(str(point.v)) != str(point.v) for point in value.pt):
                 setattr(node, field, None)
@@ -22,12 +27,12 @@ def _replace_chart_text(node, replace, visited):
             raise ValueError('待核验：图表包含独立的敏感数值，请先改为引用工作表数据。')
         elif isinstance(value, (list, tuple)):
             for item in value:
-                _replace_chart_text(item, replace, visited)
+                _replace_chart_text(item, replace, visited, replace_reference)
         else:
-            _replace_chart_text(value, replace, visited)
+            _replace_chart_text(value, replace, visited, replace_reference)
 
 
-def replace_workbook_metadata(book, replace, replace_chart=None):
+def replace_workbook_metadata(book, replace, replace_chart=None, replace_reference=None):
     for field in book.properties.__elements__:
         value = getattr(book.properties, field)
         if isinstance(value, str):
@@ -38,7 +43,7 @@ def replace_workbook_metadata(book, replace, replace_chart=None):
     for sheet in book:
         for chart in sheet._charts:
             for part in chart._charts:
-                _replace_chart_text(part, replace_chart or replace, set())
+                _replace_chart_text(part, replace_chart or replace, set(), replace_reference)
         for header in (sheet.oddHeader, sheet.evenHeader, sheet.firstHeader,
                        sheet.oddFooter, sheet.evenFooter, sheet.firstFooter):
             for part in (header.left, header.center, header.right):

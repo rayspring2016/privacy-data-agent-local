@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from privacy_data_agent.workbook_identifiers import linked_identifier_cells
 from privacy_data_agent.external_snapshots import freeze_external_attributes, localize_external_lookups
 from privacy_data_agent.workbook_metadata import replace_workbook_metadata
+from privacy_data_agent.workbook_names import is_local_sheet_reference, rename_reference, rename_xlsx_sheets
 from privacy_data_agent.anonymizer import AnonymizerState
 from privacy_data_agent.detectors import (
     EMPLOYEE_EMAIL_HEADERS,
@@ -574,8 +575,6 @@ def anonymize_xlsx_bytes(
         def replace_customer(match):
             return customer_tokens.get(match.group(0), match.group(0))
         for sheet_number, sheet in enumerate(workbook.worksheets, 1):
-            if customer_pattern.sub(replace_customer, sheet.title) != sheet.title:
-                raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表名称含客户名称，请先改用不含客户名称的表名。")
             for row in sheet.iter_rows():
                 for cell in row:
                     if isinstance(cell.value, str):
@@ -584,9 +583,12 @@ def anonymize_xlsx_bytes(
                             for token in formula.items:
                                 if token.subtype == "TEXT":
                                     literal = token.value[1:-1].replace('""', '"')
+                                    if is_local_sheet_reference(literal, workbook.sheetnames):
+                                        continue
                                     token.value = '"' + customer_pattern.sub(replace_customer, literal).replace('"', '""') + '"'
                                 elif token.subtype == "RANGE" and customer_pattern.sub(replace_customer, token.value) != token.value:
-                                    raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表 {cell.coordinate} 的公式引用名称含客户名称，请先调整引用名称。")
+                                    if not is_local_sheet_reference(token.value, workbook.sheetnames):
+                                        raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表 {cell.coordinate} 的公式引用名称含客户名称，请先调整引用名称。")
                             cell.value = formula.render()
                         elif cell.data_type != "f":
                             replaced = customer_pattern.sub(replace_customer, cell.value)
@@ -599,6 +601,7 @@ def anonymize_xlsx_bytes(
                         if cell.comment.author:
                             cell.comment.author = customer_pattern.sub(replace_customer, cell.comment.author)
 
+    worksheet_names = {}
     if state.entries:
         bindings = {}
         for entry in state.entries:
@@ -662,15 +665,20 @@ def anonymize_xlsx_bytes(
                 lambda match: identity_token(match.group(0), "文件附加信息")
                 if match.group(0) in metadata_originals else match.group(0), text,
             ) if metadata_pattern else text
-            for number, sheet in enumerate(workbook, 1):
-                if replace_metadata(sheet.title) != sheet.title:
-                    raise IdentityReviewError(f"待核验：第 {number} 张工作表名称含敏感信息，请先改用不含敏感信息的工作表名称。")
+            state.used_tokens.update(title.upper() for title in workbook.sheetnames)
+            for sheet in workbook:
+                if metadata_pattern and any(match.group(0) in metadata_originals
+                                            for match in metadata_pattern.finditer(sheet.title)):
+                    worksheet_names[sheet.title] = state.token_for(
+                        EntityType.WORKSHEET, sheet.title, identity_key='worksheet:' + uuid4().hex,
+                    )
             chart_pattern = text_pattern({original for original in bindings if len(original) >= 2})
             replace_chart = lambda text: chart_pattern.sub(
                 lambda match: identity_token(match.group(0), "图表文字")
                 if match.group(0) in bindings else match.group(0), text,
             )
-            replace_workbook_metadata(workbook, replace_metadata, replace_chart)
+            replace_workbook_metadata(workbook, replace_metadata, replace_chart,
+                                      replace_reference=lambda value: rename_reference(value, worksheet_names))
         identities_pattern = text_pattern({original for original in bindings if len(original) >= 2 and not original.isdigit()})
         for number, sheet in enumerate(workbook.worksheets, 1):
             for address, original in original_formulas.get(sheet.title, {}).items():
@@ -682,6 +690,8 @@ def anonymize_xlsx_bytes(
                     if token.subtype != "TEXT":
                         continue
                     literal = token.value[1:-1].replace('""', '"')
+                    if is_local_sheet_reference(literal, workbook.sheetnames):
+                        continue
                     if preserve_analysis_number(literal, "金额"):
                         continue
                     if literal.strip() in bindings:
@@ -699,6 +709,7 @@ def anonymize_xlsx_bytes(
     workbook_bytes = output.getvalue()
     if preserve_calculations:
         workbook_bytes = _restore_formulas(workbook_bytes, original_formulas)
+    workbook_bytes = rename_xlsx_sheets(workbook_bytes, worksheet_names)
     return WorkbookAnonymizeResult(
         workbook_bytes=workbook_bytes,
         mapping=state.to_mapping_file(),

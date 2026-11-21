@@ -108,13 +108,15 @@ def test_known_identity_is_not_left_in_secondary_text(preserve, surface):
     assert 'PDA_' not in text_payload(restored)
 
 
-def test_known_name_in_sheet_title_requires_review():
+def test_known_name_in_sheet_title_is_automatically_masked():
     book = Workbook()
     book.active.title = '张三的记录'
     book.active.append(['姓名', '工号'])
     book.active.append(['张三', '000123'])
-    with pytest.raises(ValueError, match='工作表名称'):
-        anonymize_xlsx_bytes(workbook_bytes(book))
+    result = anonymize_xlsx_bytes(workbook_bytes(book))
+    assert load_workbook(BytesIO(result.workbook_bytes)).active.title.startswith('PDA_')
+    restored = restore_bytes(result.workbook_bytes, 'report.xlsx', result.mapping)
+    assert load_workbook(BytesIO(restored)).active.title == '张三的记录'
 
 
 @pytest.mark.parametrize('preserve', [False, True])

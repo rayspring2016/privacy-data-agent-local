@@ -87,3 +87,9 @@ uv run --extra dev python tools/verify_release.py
 - 对已识别姓名出现在 sheet 名或图表引用名称的情况，选择提示调整后重试，避免直接改名破坏引用。
 
 相关故障定位：[[grouped-pivot-compatibility]]。
+
+## v1.15.3 跟进
+
+用户反馈工作表名称检查妨碍常规脱敏，现已由自动改名及引用同步替代该拦截。
+见 [[worksheet-name-anonymization]]；旧报告中的“先改名后重试”不再适用于本地表名。
+v1.15.3 的 19 条新增用例覆盖表名、公式、图表、内部链接、定义名称、打印区域、反脱敏及网页处理；两个 Python 环境的发行包测试均为 424 条通过。

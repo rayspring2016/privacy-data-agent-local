@@ -558,7 +558,7 @@ def test_short_customer_name_does_not_replace_part_of_existing_token(registry):
 
 
 @pytest.mark.parametrize("location", ["formula_reference", "sheet_title"])
-def test_customer_name_in_formula_or_sheet_title_requires_review(registry, location):
+def test_customer_sheet_title_is_masked_but_external_customer_reference_requires_review(registry, location):
     book = Workbook()
     book.active.append(["客户名称", "公式"])
     book.active.append(["示例科技有限公司", None])
@@ -568,6 +568,11 @@ def test_customer_name_in_formula_or_sheet_title_requires_review(registry, locat
         book.active.title = "示例科技有限公司"
     buffer = BytesIO()
     book.save(buffer)
+    if location == 'sheet_title':
+        result = anonymize_upload("formulas.xlsx", buffer.getvalue(), consistent_ids=True)
+        output = load_workbook(BytesIO(result['anonymized_xlsx']))
+        assert output.active.title.startswith('PDA_')
+        return
     with pytest.raises(ValueError, match="客户名称") as error:
         anonymize_upload("formulas.xlsx", buffer.getvalue(), consistent_ids=True)
     assert "示例科技有限公司" not in str(error.value)
