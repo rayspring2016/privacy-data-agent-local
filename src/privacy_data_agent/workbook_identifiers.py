@@ -32,7 +32,8 @@ def local_range(book, sheet, value):
     title, bang, address = value.rpartition('!')
     title = title[1:-1].replace("''", "'") if title.startswith("'") and title.endswith("'") else title
     if bang:
-        if title not in book.sheetnames:
+        title = next((name for name in book.sheetnames if name.casefold() == title.casefold()), None)
+        if title is None:
             return None
         sheet = book[title]
     else:
@@ -76,7 +77,8 @@ def linked_identifier_cells(book, formulas, header_row, pivots):
                 if len(args) != 4:
                     continue
                 args = [[t for t in arg if t.type != 'WHITE-SPACE'] for arg in args]
-                if any(len(args[i]) != 1 for i in (0, 1, 3)) or args[3][0].value.upper() not in {'FALSE', '0'}:
+                exact = ''.join(token.value for token in args[3]).upper()
+                if any(len(args[i]) != 1 for i in (0, 1)) or exact not in {'FALSE', 'FALSE()', '0'}:
                     continue
                 if args[0][0].subtype != 'RANGE' or args[1][0].subtype != 'RANGE':
                     continue
