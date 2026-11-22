@@ -171,8 +171,11 @@ def test_web_keeps_explicit_calculation_choice_when_processing_another_file(tmp_
     app.checkbox(key='preserve_calculations').set_value(preserve).run()
     app.session_state['anonymize_result'] = anonymize_upload(upload.name, upload.getvalue(), preserve_calculations=preserve)
     app.run()
+    app.run()
     assert not app.exception and not app.error
     assert app.session_state['anonymize_result']['preserve_calculations'] is preserve
     next(button for button in app.button if button.label == '处理其他文件').click().run()
     assert app.checkbox(key='preserve_calculations').value is preserve
+    assert app.checkbox(key='preserve_calculations').proto.set_value is True
+    assert app.checkbox(key='preserve_calculations').proto.value is preserve
     assert not app.exception

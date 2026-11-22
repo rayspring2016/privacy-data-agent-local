@@ -1025,6 +1025,8 @@ def render_anonymize() -> None:
     else:
         st.caption("不读取或更新统一编号库；如导入历史映射，则仅沿用该文件中的编号。")
 
+    # Re-created widgets need an explicit value update, not only a saved key.
+    st.session_state.preserve_calculations = st.session_state.get("calculation_mode_preference", st.session_state.preserve_calculations)
     st.checkbox("核验模式（保留数值和原公式）", key="preserve_calculations",
                 on_change=lambda: st.session_state.update({"calculation_mode_preference": st.session_state.preserve_calculations}),
                 help="用于提成、薪资和人效核验。保留金额、比例、系数等业务数值，保留 XLSX 原公式及原计算结果；姓名、工号、工资卡号、客户名称等仍脱敏。外部人员属性取保存结果；内部精确 VLOOKUP 查找键同步处理。输出为手动计算的核验工作簿，身份条件可能被替换；重新计算请在原表核对身份后完成。")
