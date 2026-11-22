@@ -1047,6 +1047,9 @@ def render_anonymize() -> None:
             st.write(f"  • {f.name} ({f.size / 1024:.1f} KB)")
 
     if has_file:
+        if (not st.session_state.preserve_calculations and st.session_state.anonymize_salary
+                and any(Path(file.name).suffix.lower() == ".xlsx" for file in uploaded_files)):
+            st.warning("当前会隐藏薪资数值；金额运算可能产生 #VALUE!、#DIV/0! 或错误合计。需要继续计算原金额，请开启“核验模式（保留数值和原公式）”，该模式会保留真实金额。")
         st.markdown("### 第二步：处理前预览（可选）")
 
         # v1.12.0: D8 — Pre-anonymization preview stats
