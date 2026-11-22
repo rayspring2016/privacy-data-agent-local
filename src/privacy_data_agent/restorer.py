@@ -71,6 +71,7 @@ def _restore_pptx(content: bytes, mapping: MappingFile) -> bytes:
 
 def _restore_xlsx(content: bytes, mapping: MappingFile) -> bytes:
     from openpyxl import load_workbook
+    from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
     content = rename_xlsx_sheets(content, {entry.token: entry.original for entry in mapping.entries
                                          if entry.entity_type.value == 'worksheet'})
@@ -78,30 +79,48 @@ def _restore_xlsx(content: bytes, mapping: MappingFile) -> bytes:
     preserve = workbook.calculation is not None and workbook.calculation.calcMode == "manual"
     cached = load_workbook(BytesIO(content), data_only=True, read_only=True) if preserve else None
     formulas = {}
+    formula_attributes = {}
     for number, worksheet in enumerate(workbook.worksheets):
         cache_rows = iter(cached.worksheets[number].iter_rows(values_only=True)) if cached else None
         for row in worksheet.iter_rows():
             values = next(cache_rows) if cache_rows else None
             for cell in row:
+                if isinstance(cell.value, (ArrayFormula, DataTableFormula)):
+                    formula_attributes.setdefault(worksheet.title, {})[cell.coordinate] = dict(cell.value)
+                    if isinstance(cell.value, ArrayFormula):
+                        cell.value = cell.value.text
+                        cell.data_type = "f"
                 if isinstance(cell.value, str):
                     replaced = _replace_all(cell.value, mapping)
-                    if preserve and cell.data_type == "f":
+                    if cell.data_type == "f":
                         formulas.setdefault(worksheet.title, {})[cell.coordinate] = replaced
+                    if preserve and cell.data_type == "f":
                         value = values[cell.column - 1]
                         cell.value = _replace_all(value, mapping) if isinstance(value, str) else value
                         if cell.data_type == "f":
                             cell.data_type = "s"
                     elif replaced != cell.value:
                         cell.value = replaced
+                elif preserve and isinstance(cell.value, DataTableFormula):
+                    value = values[cell.column - 1]
+                    cell.value = _replace_all(value, mapping) if isinstance(value, str) else value
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
 
     replace_workbook_metadata(workbook, lambda text: _replace_all(text, mapping))
+    if not preserve:
+        for worksheet in workbook:
+            for address, attributes in formula_attributes.get(worksheet.title, {}).items():
+                if attributes['t'] == 'array':
+                    worksheet[address] = ArrayFormula(ref=attributes['ref'], text=worksheet[address].value)
     buf = BytesIO()
     workbook.save(buf)
     if cached:
         cached.close()
+    if preserve:
         from privacy_data_agent.workbook_anonymizer import _restore_formulas
 
-        return _restore_formulas(buf.getvalue(), formulas)
+        return _restore_formulas(buf.getvalue(), formulas, formula_attributes)
     return buf.getvalue()
 
 

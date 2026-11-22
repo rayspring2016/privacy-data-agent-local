@@ -14,6 +14,7 @@ from openpyxl.formula.tokenizer import Tokenizer
 from openpyxl.pivot.cache import FieldGroup
 from openpyxl.pivot.fields import Index
 from openpyxl.workbook.properties import CalcProperties
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.utils.cell import get_column_letter, range_boundaries, coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -196,20 +197,23 @@ def _identity_location(sheet_number, start, field_rows):
     return describe
 
 
-def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> bytes:
+def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]], attributes=None) -> bytes:
     """Attach original formulas to the already anonymized cached values."""
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     relationship_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
     output = BytesIO()
+    attributes = attributes or {}
     with ZipFile(BytesIO(content)) as source, ZipFile(output, "w", ZIP_DEFLATED) as target:
         metadata = ET.fromstring(source.read("xl/workbook.xml"))
         metadata.find(ns + "workbookPr").set("updateLinks", "never")
         relationships = {item.get("Id"): item.get("Target") for item in ET.fromstring(source.read("xl/_rels/workbook.xml.rels"))}
         by_path = {}
         for sheet in metadata.find(ns + "sheets"):
-            if sheet.get("name") in formulas:
+            if sheet.get("name") in formulas or sheet.get("name") in attributes:
                 path = relationships[sheet.get(relationship_ns + "id")]
-                by_path[path.lstrip("/") if path.startswith("/") else "xl/" + path] = formulas[sheet.get("name")]
+                by_path[path.lstrip("/") if path.startswith("/") else "xl/" + path] = (
+                    formulas.get(sheet.get("name"), {}), attributes.get(sheet.get("name"), {}),
+                )
         for item in source.infolist():
             data = source.read(item.filename)
             if item.filename == "xl/workbook.xml":
@@ -217,7 +221,9 @@ def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> by
             elif item.filename in by_path:
                 root = ET.fromstring(data); rows = root.find(ns + "sheetData")
                 row_map = {int(row.get("r")): row for row in rows}
-                for address, formula in by_path[item.filename].items():
+                sheet_formulas, sheet_attributes = by_path[item.filename]
+                for address in sheet_formulas.keys() | sheet_attributes.keys():
+                    formula = sheet_formulas.get(address, "")
                     number, _ = coordinate_to_tuple(address)
                     row = row_map.get(number)
                     if row is None:
@@ -231,7 +237,10 @@ def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> by
                         ET.SubElement(cell, ns + "v").text = text
                     elif cell.find(ns + "v") is None:
                         cell.set("t", "str"); ET.SubElement(cell, ns + "v")
-                    ET.SubElement(cell, ns + "f").text = formula[1:]
+                    existing = cell.find(ns + "f")
+                    if existing is not None:
+                        cell.remove(existing)
+                    ET.SubElement(cell, ns + "f", sheet_attributes.get(address, {})).text = formula[1:] if formula else None
                     cell[:] = sorted(cell, key=lambda node: node.tag != ns + "f")
                     row[:] = sorted(row, key=lambda node: coordinate_to_tuple(node.get("r"))[1])
                 rows[:] = sorted(rows, key=lambda row: int(row.get("r")))
@@ -258,6 +267,15 @@ def anonymize_xlsx_bytes(
     if FieldGroup.discretePr.expected_type is NestedInteger:
         FieldGroup.discretePr.expected_type = Index
     workbook = load_workbook(BytesIO(content))
+    formula_attributes = {}
+    for sheet in workbook:
+        for row in sheet:
+            for cell in row:
+                if isinstance(cell.value, (ArrayFormula, DataTableFormula)):
+                    formula_attributes.setdefault(sheet.title, {})[cell.coordinate] = dict(cell.value)
+                    if isinstance(cell.value, ArrayFormula):
+                        cell.value = cell.value.text
+                        cell.data_type = "f"
     if preserve_calculations:
         anonymize_salary = False
     formula_count = 0
@@ -272,6 +290,10 @@ def anonymize_xlsx_bytes(
         headers = {sheet.title: _header_by_column(sheet, header_row or _detect_xlsx_header_row(sheet)) for sheet in workbook}
         external_value_count = freeze_external_attributes(workbook, cached, headers)
         localized_external_formula_count = localize_external_lookups(workbook, cached, headers)
+    formula_attributes = {
+        title: {address: value for address, value in cells.items() if workbook[title][address].data_type == "f"}
+        for title, cells in formula_attributes.items()
+    }
     # Lookup source discovery applies to both modes, independently of cache preservation.
     original_formulas = {
         sheet.title: {cell.coordinate: rename_formula(cell.value, {}) for row in sheet.iter_rows() for cell in row
@@ -292,11 +314,12 @@ def anonymize_xlsx_bytes(
                 for cell, value in zip(row, value_row):
                     if cell.data_type != "f":
                         continue
-                    if not isinstance(cell.value, str):
+                    if not isinstance(cell.value, (str, DataTableFormula)):
                         raise ValueError(f"第 {sheet_number} 张工作表 {cell.coordinate} 的公式类型暂不支持核验保留。")
                     if value.value is None and value.data_type not in {"s", "str", "inlineStr"}:
                         raise ValueError(f"第 {sheet_number} 张工作表 {cell.coordinate} 缺少已保存的计算结果，请用 Excel 重新计算并保存原文件后再处理。")
-                    original_formulas.setdefault(sheet.title, {})[cell.coordinate] = cell.value
+                    if isinstance(cell.value, str):
+                        original_formulas.setdefault(sheet.title, {})[cell.coordinate] = cell.value
                     cell.value = value.value
                     if isinstance(value.value, str) and value.data_type != "e":
                         cell.data_type = "s"
@@ -707,11 +730,16 @@ def anonymize_xlsx_bytes(
                 if not preserve_calculations:
                     sheet[address] = formula.render()
 
+    if not preserve_calculations:
+        for sheet in workbook:
+            for address, attributes in formula_attributes.get(sheet.title, {}).items():
+                if attributes['t'] == 'array':
+                    sheet[address] = ArrayFormula(ref=attributes['ref'], text=sheet[address].value)
     output = BytesIO()
     workbook.save(output)
     workbook_bytes = output.getvalue()
     if preserve_calculations:
-        workbook_bytes = _restore_formulas(workbook_bytes, original_formulas)
+        workbook_bytes = _restore_formulas(workbook_bytes, original_formulas, formula_attributes)
     workbook_bytes = rename_xlsx_sheets(workbook_bytes, worksheet_names)
     return WorkbookAnonymizeResult(
         workbook_bytes=workbook_bytes,
