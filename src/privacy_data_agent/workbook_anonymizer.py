@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from privacy_data_agent.workbook_identifiers import linked_identifier_cells
 from privacy_data_agent.external_snapshots import freeze_external_attributes, localize_external_lookups
 from privacy_data_agent.workbook_metadata import replace_workbook_metadata
-from privacy_data_agent.workbook_names import is_local_sheet_reference, rename_reference, rename_xlsx_sheets
+from privacy_data_agent.workbook_names import is_local_sheet_reference, rename_formula, rename_reference, rename_xlsx_sheets
 from privacy_data_agent.anonymizer import AnonymizerState
 from privacy_data_agent.detectors import (
     EMPLOYEE_EMAIL_HEADERS,
@@ -274,10 +274,13 @@ def anonymize_xlsx_bytes(
         localized_external_formula_count = localize_external_lookups(workbook, cached, headers)
     # Lookup source discovery applies to both modes, independently of cache preservation.
     original_formulas = {
-        sheet.title: {cell.coordinate: cell.value for row in sheet.iter_rows() for cell in row
+        sheet.title: {cell.coordinate: rename_formula(cell.value, {}) for row in sheet.iter_rows() for cell in row
                       if cell.data_type == "f" and isinstance(cell.value, str)}
         for sheet in workbook.worksheets
     }
+    for sheet in workbook:
+        for address, formula in original_formulas[sheet.title].items():
+            sheet[address] = formula
     external_link_count = len(workbook._external_links)
     for index, link in enumerate(workbook._external_links, 1):
         link.externalBook.sheetDataSet = None

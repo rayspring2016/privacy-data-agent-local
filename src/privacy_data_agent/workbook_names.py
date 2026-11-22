@@ -38,6 +38,37 @@ def rename_reference(value, names):
 def rename_formula(value, names):
     has_equals = value.startswith('=')
     formula = Tokenizer(value if has_equals else '=' + value)
+    # Fold literal-only reference fragments before identity text is anonymized.
+    items = []
+    functions = []
+    index = 0
+    while index < len(formula.items):
+        token = formula.items[index]
+        if token.type == 'FUNC':
+            if token.subtype == 'OPEN':
+                functions.append(token.value.upper())
+            elif functions:
+                functions.pop()
+        if token.subtype == 'TEXT' and 'INDIRECT(' in functions:
+            end = index + 1
+            literal = token.value[1:-1].replace('""', '"')
+            while end < len(formula.items):
+                operator = end
+                while operator < len(formula.items) and formula.items[operator].type == 'WHITE-SPACE':
+                    operator += 1
+                part = operator + 1
+                while part < len(formula.items) and formula.items[part].type == 'WHITE-SPACE':
+                    part += 1
+                if part >= len(formula.items) or formula.items[operator].value != '&' or formula.items[part].subtype != 'TEXT':
+                    break
+                literal += formula.items[part].value[1:-1].replace('""', '"')
+                end = part + 1
+            if end > index + 1 and _sheet_reference(literal):
+                token.value = '"' + literal.replace('"', '""') + '"'
+                index = end - 1
+        items.append(token)
+        index += 1
+    formula.items = items
     for token in formula.items:
         if token.subtype == 'RANGE':
             token.value = rename_reference(token.value, names)
