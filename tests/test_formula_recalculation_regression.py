@@ -147,3 +147,32 @@ def test_web_warns_about_salary_masking_without_calculation_mode(tmp_path, monke
     warnings = [warning.value for warning in app.warning if '薪资数值' in warning.value]
     assert bool(warnings) is not preserve
     assert app.session_state['anonymize_salary'] is True
+
+
+@pytest.mark.parametrize('preserve', [False, True])
+def test_web_keeps_explicit_calculation_choice_when_processing_another_file(tmp_path, monkeypatch, preserve):
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    from privacy_data_agent import identity_store
+    from privacy_data_agent.web_helpers import anonymize_upload
+
+    book = Workbook()
+    book.active.append(['工号', '姓名', '工资'])
+    book.active.append(['E001', '张三', 10000])
+    upload = BytesIO()
+    book.save(upload)
+    upload.name = 'payroll.xlsx'
+    upload.size = len(upload.getvalue())
+    uploader = st.file_uploader
+    monkeypatch.setattr(st, 'file_uploader', lambda *args, **kwargs: [upload] if kwargs.get('key') == 'multi_file_uploader' else uploader(*args, **kwargs))
+    monkeypatch.setattr(identity_store, 'identity_mapping_path', lambda: tmp_path / 'mapping.json')
+    app = AppTest.from_file(str(Path(__file__).parents[1] / 'src/privacy_data_agent/web_app.py')).run()
+    app.checkbox(key='preserve_calculations').set_value(not preserve).run()
+    app.checkbox(key='preserve_calculations').set_value(preserve).run()
+    app.session_state['anonymize_result'] = anonymize_upload(upload.name, upload.getvalue(), preserve_calculations=preserve)
+    app.run()
+    assert not app.exception and not app.error
+    assert app.session_state['anonymize_result']['preserve_calculations'] is preserve
+    next(button for button in app.button if button.label == '处理其他文件').click().run()
+    assert app.checkbox(key='preserve_calculations').value is preserve
+    assert not app.exception
