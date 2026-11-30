@@ -12,7 +12,7 @@ from privacy_data_agent.workbook_identifiers import lookup_arguments, local_rang
 HEADERS = {EntityType.EMPLOYEE_ID: '工号', EntityType.ID_NUMBER: '身份证号',
            EntityType.EMAIL: '邮箱', EntityType.BANK_ACCOUNT: '银行卡号',
            EntityType.DEPARTMENT: '部门', EntityType.CUSTOMER: '客户名称',
-           EntityType.PHONE: '电话', EntityType.JOB_TITLE: '岗位', EntityType.SALARY: '金额'}
+           EntityType.PHONE: '电话', EntityType.JOB_TITLE: '岗位', EntityType.SALARY: '薪资'}
 
 
 ATTRIBUTE_TYPES = set(HEADERS) - {EntityType.SALARY}

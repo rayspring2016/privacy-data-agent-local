@@ -789,12 +789,19 @@ def anonymize_xlsx_file(
 
 def _detect_xlsx_header_row(worksheet) -> int:
     raw_rows: list[list[str]] = []
-    for row in worksheet.iter_rows(min_row=1, max_row=3, values_only=True):
+    for row in worksheet.iter_rows(min_row=1, max_row=min(50, worksheet.max_row), values_only=True):
         raw_rows.append([str(c) if c is not None else "" for c in row])
     # Group titles may contain many entity keywords; prefer an actual identity header.
     for index, values in enumerate(raw_rows, 1):
         normalized = {value.strip().lower() for value in values}
         if normalized & EMPLOYEE_ID_HEADERS and normalized & (PRIMARY_NAME_HEADERS | EMPLOYEE_EMAIL_HEADERS):
+            return index
+    candidates = [(sum(bool(detect_column_entity_type(value)) for value in values), index)
+                  for index, values in enumerate(raw_rows, 1)
+                  if sum(bool(value.strip()) for value in values) >= 2]
+    if candidates:
+        hits, index = max(candidates, key=lambda item: item[0])
+        if hits >= 2:
             return index
     return detect_header_row(raw_rows)
 

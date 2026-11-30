@@ -276,10 +276,10 @@ def test_encrypted_mapping_restores_downloaded_outputs(filename):
     key = Fernet.generate_key().decode()
     result = anonymize_upload('source.csv', '姓名,工号\n张三,000123\n'.encode(), encryption_key=key)
     with ZipFile(BytesIO(result['zip_bundle'])) as archive:
-        mapping = archive.read('mapping.local.json')
+        mapping = archive.read(result['mapping_download_name'])
         assert '张三'.encode() not in mapping and b'000123' not in mapping
     token = json.loads(result['mapping_json'])['entries'][0]['token']
     content = result['anonymized_xlsx'] if filename.endswith('.xlsx') else token.encode()
-    restored = restore_report_upload(content, filename, 'mapping.local.json', mapping, decryption_key=key)
+    restored = restore_report_upload(content, filename, result['mapping_download_name'], mapping, decryption_key=key)
     text = text_payload(restored['content']) if filename.endswith('.xlsx') else restored['content'].decode()
     assert '张三' in text and 'PDA_' not in text

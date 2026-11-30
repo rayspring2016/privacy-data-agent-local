@@ -67,5 +67,5 @@ def test_batch_page_continues_after_unresolved_employee(tmp_path, monkeypatch):
     assert registry.exists()
     assert any("待核验" in warning.value for warning in app.warning)
     with zipfile.ZipFile(BytesIO(batch["consolidated_zip"])) as archive:
-        assert "03_anonymized.xlsx" in archive.namelist()
-        assert "02_anonymized.xlsx" not in archive.namelist()
+        assert any(name.startswith("03_") and name.endswith("_anonymized.xlsx") for name in archive.namelist())
+        assert not any(name.startswith("02_") and name.endswith("_anonymized.xlsx") for name in archive.namelist())

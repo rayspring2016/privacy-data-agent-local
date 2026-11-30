@@ -557,26 +557,46 @@ def test_short_customer_name_does_not_replace_part_of_existing_token(registry):
     assert out.active["B1"].value == "DATE"
 
 
-@pytest.mark.parametrize("location", ["formula_reference", "sheet_title"])
-def test_customer_sheet_title_is_masked_but_external_customer_reference_requires_review(registry, location):
+def test_customer_name_in_external_formula_reference_requires_review(registry):
     book = Workbook()
     book.active.append(["客户名称", "公式"])
     book.active.append(["示例科技有限公司", None])
-    if location == "formula_reference":
-        book.active["B2"] = "='[示例科技有限公司.xlsx]Sheet1'!A2"
-    else:
-        book.active.title = "示例科技有限公司"
+    book.active["B2"] = "='[示例科技有限公司.xlsx]Sheet1'!A2"
     buffer = BytesIO()
     book.save(buffer)
-    if location == 'sheet_title':
-        result = anonymize_upload("formulas.xlsx", buffer.getvalue(), consistent_ids=True)
-        output = load_workbook(BytesIO(result['anonymized_xlsx']))
-        assert output.active.title.startswith('PDA_')
-        return
     with pytest.raises(ValueError, match="客户名称") as error:
         anonymize_upload("formulas.xlsx", buffer.getvalue(), consistent_ids=True)
     assert "示例科技有限公司" not in str(error.value)
     assert not registry.exists()
+
+
+@pytest.mark.parametrize('preserve', [False, True])
+def test_customer_sheet_title_and_local_reference_are_anonymized_and_restored(registry, preserve):
+    from test_lookup_identifiers import with_cache
+    from privacy_data_agent.models import MappingFile
+    from privacy_data_agent.restorer import restore_bytes
+    from zipfile import ZipFile
+    book = Workbook(); sheet = book.active; sheet.title = '示例科技有限公司'
+    sheet.append(['客户名称', '数量']); sheet.append(['示例科技有限公司', 8])
+    report = book.create_sheet('Report'); report.append(['统计', '数量'])
+    report['B2'] = "='示例科技有限公司'!B2"
+    content = with_cache(book, {'xl/worksheets/sheet2.xml': {'B2': 8}})
+    result = anonymize_upload('formulas.xlsx', content, consistent_ids=True, preserve_calculations=preserve)
+    output = load_workbook(BytesIO(result['anonymized_xlsx']))
+    title = output.worksheets[0].title
+    assert title != sheet.title and len(title) <= 31
+    assert output.worksheets[0]['A2'].value.startswith('PDA_')
+    assert output['Report']['B2'].value == f"='{title}'!B2"
+    if preserve:
+        assert load_workbook(BytesIO(result['anonymized_xlsx']), data_only=True)['Report']['B2'].value == 8
+    with ZipFile(BytesIO(result['anonymized_xlsx'])) as archive:
+        assert '示例科技有限公司'.encode() not in b'\n'.join(archive.read(name) for name in archive.namelist())
+    mapping = MappingFile.model_validate_json(result['mapping_json'])
+    assert any(entry.entity_type.value == 'worksheet' and entry.original == sheet.title for entry in mapping.entries)
+    restored = load_workbook(BytesIO(restore_bytes(result['anonymized_xlsx'], 'restored.xlsx', mapping)))
+    assert restored.worksheets[0].title == sheet.title
+    assert restored.worksheets[0]['A2'].value == '示例科技有限公司'
+    assert restored['Report']['B2'].value == "='示例科技有限公司'!B2"
 
 
 def test_customer_literal_in_formula_uses_same_token_without_changing_function(registry):

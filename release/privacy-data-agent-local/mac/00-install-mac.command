@@ -25,6 +25,16 @@ if [ ! -f ".venv/bin/python" ]; then
   fi
 fi
 
+if ! ".venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  echo "正在补齐本地运行环境的 pip ..."
+  ".venv/bin/python" -m ensurepip --upgrade
+  if [ $? -ne 0 ]; then
+    echo "补齐 pip 失败。请检查本地 Python 安装。"
+    read "unused?按回车退出..."
+    exit 1
+  fi
+fi
+
 echo "正在安装本地工具依赖 ..."
 ".venv/bin/python" -m pip install -e .
 if [ $? -ne 0 ]; then

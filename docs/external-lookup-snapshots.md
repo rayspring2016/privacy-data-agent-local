@@ -17,3 +17,5 @@ The hidden sheet and formula comments label the data as a historical cached snap
 Remove external-link metadata when no external cell formulas or defined names remain. Unsupported, incomplete, conflicting or stale cache data is not used to invent a source table. Those references retain the existing anonymized external-link handling and the UI reports that a source file is still required. Single/batch exports and CLI manifests report localized formula counts separately from remaining external links and directly taken attribute values.
 
 Tests: `tests/test_external_snapshots.py`. Related verification: [[formula-identifier-consistency]].
+
+1.15.6：薪资快照使用可识别的“薪资”表头，普通模式也隐藏快照中的金额；核验模式按明确选择保留数值。属性取保存值与业务快照分别测试，见 [[release-validation-20261130]]。

@@ -620,10 +620,14 @@ def main() -> None:
         st.markdown("<div style='padding-top:1.4rem'></div>", unsafe_allow_html=True)
         st.toggle("🌙", key="dark_mode")
 
-    anonymize_tab, aggregate_tab, restore_tab = st.tabs(["数据脱敏", "成本聚合", "报告反脱敏"])
+    anonymize_tab, document_tab, aggregate_tab, restore_tab = st.tabs(["数据脱敏", "Word/PDF 局部脱敏", "成本聚合", "报告反脱敏"])
 
     with anonymize_tab:
         render_anonymize()
+
+    with document_tab:
+        from privacy_data_agent.document_ui import render_document_privacy
+        render_document_privacy()
 
     with aggregate_tab:
         render_aggregate()
@@ -813,7 +817,7 @@ def render_anonymize() -> None:
                 st.download_button(
                     "⬇️ 下载全部（打包ZIP）",
                     data=batch["consolidated_zip"],
-                    file_name="批量脱敏数据包.zip",
+                    file_name=batch.get("zip_download_name", "批量脱敏数据包.zip"),
                     mime="application/zip",
                     use_container_width=True,
                     type="primary",
@@ -920,7 +924,7 @@ def render_anonymize() -> None:
             st.divider()
             st.markdown("### 下载结果")
 
-            zip_name = f"{result['stem']}_脱敏包.zip"
+            zip_name = result.get("zip_download_name", f"{result['stem']}_脱敏包.zip")
             col1, col2 = st.columns(2)
             with col1:
                 st.download_button(
@@ -950,7 +954,7 @@ def render_anonymize() -> None:
             st.markdown(
                 f"""
                 <p class="pda-download-caption">
-                    ZIP 包含脱敏 {format_name} + 匹配文件 + 使用说明，反脱敏时只需上传其中的 mapping.local.json。
+                    ZIP 包含脱敏 {format_name} + 同批次命名的匹配文件 + 使用说明，反脱敏时选择包中的匹配 JSON。
                 </p>
                 """,
                 unsafe_allow_html=True,
@@ -969,7 +973,7 @@ def render_anonymize() -> None:
                     st.download_button(
                         f"脱敏文件（{suffix}）",
                         data=result["anonymized_xlsx"],
-                        file_name=f"{result['stem']}_anonymized{suffix}",
+                        file_name=result.get("download_name", f"{result['stem']}_anonymized{suffix}"),
                         mime=mime_map.get(suffix, "application/octet-stream"),
                         use_container_width=True,
                         key="download_xlsx",
@@ -979,9 +983,9 @@ def render_anonymize() -> None:
                         data=(
                             result["encrypted_mapping_json"]
                             if result.get("encrypted_mapping_json") is not None
-                            else str(result["mapping_json"]).encode("utf-8")
+                            else str(result.get("export_mapping_json", result["mapping_json"])).encode("utf-8")
                         ),
-                        file_name="mapping.local.json",
+                        file_name=result.get("mapping_download_name", "mapping.local.json"),
                         mime="application/json",
                         use_container_width=True,
                         key="download_json",
@@ -990,7 +994,7 @@ def render_anonymize() -> None:
                     st.download_button(
                         "CSV 脱敏数据",
                         data=result["anonymized_csv"],
-                        file_name=f"{result['stem']}_anonymized.csv",
+                        file_name=f"{result.get('export_stem', result['stem'])}_anonymized.csv",
                         mime="text/csv",
                         use_container_width=True,
                         key="download_csv",
@@ -998,7 +1002,7 @@ def render_anonymize() -> None:
                 st.download_button(
                     "匹配表 CSV",
                     data=result["mapping_table_csv"],
-                    file_name="mapping_table.csv",
+                    file_name=f"{result.get('export_stem', result['stem'])}_mapping_table.csv",
                     mime="text/csv",
                     use_container_width=True,
                     key="download_mapping_csv",
@@ -1124,7 +1128,7 @@ def render_anonymize() -> None:
                 unsafe_allow_html=True,
             )
             seed_file = st.file_uploader(
-                "选择已有的 mapping.local.json 或 mapping_table.csv",
+                "选择已有的 *_mapping.local.json 或 *_mapping_table.csv（兼容旧名称）",
                 type=["json", "csv"],
                 accept_multiple_files=False,
                 key="seed_file_uploader",
@@ -1135,7 +1139,7 @@ def render_anonymize() -> None:
         # ── v1.10.0: 映射文件加密配置 ────────────────────────────────────────
         with st.expander("🔐 加密匹配文件（可选）", expanded=False):
             st.markdown(
-                "<p>如需对匹配文件进行加密，请开启此选项。加密后下载的 mapping.local.json 将包含加密后的敏感信息，且在反脱敏时需要输入相同密钥才能解密。</p>",
+                "<p>如需对匹配文件进行加密，请开启此选项。下载的匹配 JSON 按本次文件和批次命名；反脱敏时需要输入相同密钥才能解密。</p>",
                 unsafe_allow_html=True,
             )
             col_gen, col_key = st.columns([1, 2])
@@ -1490,7 +1494,7 @@ def render_restore() -> None:
 
     st.markdown("### 第二步：选择匹配文件")
     mapping_file = st.file_uploader(
-        "选择 mapping.local.json 或 mapping_table.csv",
+        "选择 *_mapping.local.json 或 *_mapping_table.csv（兼容旧名称）",
         type=["json", "csv"],
         accept_multiple_files=False,
         key="mapping_file_uploader",
