@@ -124,8 +124,14 @@ def extract_document_text(content, suffix):
 def _automatic_spans(text, mask_salary=True):
     # Tokens must be opaque even to the detector (hex letters can resemble IDs).
     clear = TOKEN.sub(lambda match: ' ' * len(match.group()), text)
-    spans = [span for span in _entity_spans(clear) if not (
-        span[2] == EntityType.EMPLOYEE and span[3] in {'文本框', '页眉', '页脚'})]
+    spans = list(_entity_spans(clear))
+    offset = 0
+    for line in clear.splitlines(keepends=True):
+        spans.extend((start + offset, end + offset, kind, value)
+                     for start, end, kind, value in _entity_spans(line))
+        offset += len(line)
+    spans = list(dict.fromkeys(span for span in spans if not (
+        span[2] == EntityType.EMPLOYEE and span[3] in {'文本框', '页眉', '页脚'})))
     for pattern, kind in LABELED:
         if kind == EntityType.SALARY and not mask_salary: continue
         for match in pattern.finditer(clear):
@@ -160,22 +166,29 @@ def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_s
     for term in rules['terms']:
         for match in re.finditer(re.escape(term), text):
             candidates.append((*match.span(), EntityType.CUSTOMER, term))
-    accepted = []
-    for start, end, kind, original in sorted(candidates, key=lambda item: (item[0], -(item[1] - item[0]))):
-        if accepted and start < accepted[-1][1]: continue
-        accepted.append((start, end, kind, original))
-    output, cursor, reviews = [], 0, set()
-    for start, end, kind, original in accepted:
-        tokens = known.get(original, set())
-        if len(tokens) == 1:
-            token = next(iter(tokens))
-        else:
-            kind = kind or EntityType.EMPLOYEE
-            key = 'unverified:document:' + original if kind == EntityType.EMPLOYEE else None
-            token = state.token_for(kind, original, identity_key=key)
-            if key: reviews.add(token)
-        output.extend([text[cursor:start], token]); cursor = end
-    output.append(text[cursor:]); prepared = ''.join(output)
+    prepared, reviews = text, set()
+    for attempt in range(4):
+        if attempt:
+            text = prepared
+            candidates = _automatic_spans(text, mask_salary) if rules['mode'] != 'custom' else []
+            if not candidates:
+                break
+        accepted = []
+        for start, end, kind, original in sorted(candidates, key=lambda item: (item[0], -(item[1] - item[0]))):
+            if accepted and start < accepted[-1][1]: continue
+            accepted.append((start, end, kind, original))
+        output, cursor = [], 0
+        for start, end, kind, original in accepted:
+            tokens = known.get(original, set())
+            if len(tokens) == 1:
+                token = next(iter(tokens))
+            else:
+                kind = kind or EntityType.EMPLOYEE
+                key = 'unverified:document:' + original if kind == EntityType.EMPLOYEE else None
+                token = state.token_for(kind, original, identity_key=key)
+                if key: reviews.add(token)
+            output.extend([text[cursor:start], token]); cursor = end
+        output.append(text[cursor:]); prepared = ''.join(output)
     audit_document_text(prepared, rules, mask_salary)
     return PreparedDocument(prepared, state.to_mapping_file(), rules, len(reviews))
 

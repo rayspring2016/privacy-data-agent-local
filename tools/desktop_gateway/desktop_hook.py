@@ -386,6 +386,70 @@ def download_controls_only(tool, args):
     return bool(re.fullmatch(r"\s*(?:(?:" + '|'.join(statements) + r")\s*;\s*)+", code))
 
 
+def anonymous_output(event, value, marker):
+    """Only create plain-text outputs; never execute code or alter existing files."""
+    if not value.get('prepared'):
+        return False
+    tool, args = event.get('tool_name', ''), event.get('tool_input', {})
+    if isinstance(args, str):
+        args = {'input': args}
+    if not isinstance(args, dict):
+        return False
+    outputs = {}
+    if tool in {'Write', 'write_file'}:
+        path, content = args.get('file_path', args.get('path')), args.get('content')
+        if isinstance(path, str) and isinstance(content, str):
+            outputs[path] = content
+    elif tool in {'apply_patch', 'functions.apply_patch', 'Bash'}:
+        patch = args.get('input', args.get('patch', args.get('command', args.get('cmd', ''))))
+        if not isinstance(patch, str):
+            return False
+        lines = patch.splitlines()
+        if len(lines) < 4 or lines[0] != '*** Begin Patch' or lines[-1] != '*** End Patch':
+            return False
+        current, body = None, []
+        for line in lines[1:-1]:
+            if line.startswith('*** Add File: '):
+                if current is not None:
+                    outputs[current] = '\n'.join(body) + '\n'
+                current, body = line.removeprefix('*** Add File: '), []
+                if current in outputs:
+                    return False
+            elif current is not None and line.startswith('+'):
+                body.append(line[1:])
+            else:
+                return False
+        if current is not None:
+            outputs[current] = '\n'.join(body) + '\n'
+    if not outputs or len(outputs) > 20 or sum(len(text) for text in outputs.values()) > 2000000:
+        return False
+    cwd = event.get('cwd')
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+        return False
+    root = Path(cwd).resolve()
+    inputs = {os.path.abspath(item['path']) for item in value.get('inputs', [])}
+    expected = {}
+    for name, content in outputs.items():
+        path = Path(name) if Path(name).is_absolute() else root / name
+        if '..' in path.parts or path.suffix.lower() not in {'.md', '.html', '.txt'}:
+            return False
+        if not path.is_relative_to(root) or protected_path(path) or str(path) in inputs or str(path) in value.get('prepared', []):
+            return False
+        if any(parent.is_symlink() for parent in [path, *path.parents]):
+            return False
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        if event.get('hook_event_name') == 'PreToolUse':
+            if path.exists():
+                return False
+        elif value.get('pending_outputs', {}).get(str(path)) != digest:
+            return False
+        expected[str(path)] = digest
+    if event.get('hook_event_name') == 'PreToolUse':
+        value['pending_outputs'] = expected
+        save_state(marker, value)
+    return True
+
+
 def _hook(event, state):
     kind = event.get('hook_event_name')
     session = event.get('session_id')
@@ -424,7 +488,10 @@ def _hook(event, state):
         guarded = value['required'] or value.get('failed') or any(v['role'] in {'unknown', 'safe', 'template'} for v in value.get('inputs', []))
         if tool in TOOLS:
             if kind == 'PreToolUse' and value.get('failed') and tool.endswith('read_prepared'):
-                return block(event)
+                origin = value.get('artifacts', {}).get(args.get('artifact_id'))
+                failures = value.get('failed_inputs', ['*'])
+                if origin is None or '*' in failures or origin in failures:
+                    return block(event)
             if kind == 'PostToolUse':
                 result = tool_result(event)
                 pending = [v for v in value.get('inputs', []) if v['role'] in {'sensitive', 'unknown'} and not v.get('ready')]
@@ -463,6 +530,8 @@ def _hook(event, state):
                 save_state(marker, value)
             return {}
         if guarded:
+            if anonymous_output(event, value, marker):
+                return {}
             if download_controls_only(tool, args):
                 return {}
             if tool in {'AskUserQuestion', 'request_user_input', 'request_user_input_async', 'update_plan',

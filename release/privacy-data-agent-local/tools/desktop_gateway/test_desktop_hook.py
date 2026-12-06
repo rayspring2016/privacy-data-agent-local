@@ -328,3 +328,61 @@ class DownloadGateTests(unittest.TestCase):
     def test_body_eval_and_screenshot_still_denied(self):
         for code in ["await exportTab.playwright.domSnapshot();", "await exportTab.screenshot({});", "await exportTab.playwright.evaluate(()=>document.body.innerText);", "await exportTab.clipboard.readText();", "await exportTab.goto('https://example.test');"]:
             self.assertIn('hookSpecificOutput',self.call(code))
+
+class PartialBatchOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(dir='/private/tmp');self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name);self.state=self.root/'state'
+        self.session='partial-batch';self.marker=self.state/(gate.hashlib.sha256(self.session.encode()).hexdigest()+'.json')
+        self.origin=str(self.root/'failed.pdf');self.good=str(self.root/'good.pdf')
+        self.artifact='a'*32+'-1.csv'
+        gate.save_state(self.marker,{'required':True,'failed':True,'failed_inputs':[self.origin],
+            'inputs':[{'path':self.origin,'role':'sensitive','ready':False},{'path':self.good,'role':'sensitive','ready':True}],
+            'prepared':[str(self.root/'anonymous.csv')],'artifacts':{self.artifact:self.good}})
+
+    def call(self,tool,args,kind='PreToolUse'):
+        return gate.hook({'hook_event_name':kind,'session_id':self.session,'cwd':str(self.root),
+                         'tool_name':tool,'tool_input':args},self.state)
+
+    def test_other_failed_input_does_not_block_valid_artifact(self):
+        self.assertEqual(self.call('mcp__local_privacy__read_prepared',{'artifact_id':self.artifact}),{})
+
+    def test_failed_artifact_remains_blocked(self):
+        value=gate.json.loads(self.marker.read_text());value['artifacts'][self.artifact]=self.origin;gate.save_state(self.marker,value)
+        self.assertIn('hookSpecificOutput',self.call('mcp__local_privacy__read_prepared',{'artifact_id':self.artifact}))
+
+    def test_create_generated_markdown_without_unlocking_original(self):
+        target=self.root/'analysis.md';patch=f'*** Begin Patch\n*** Add File: {target}\n+# Synthetic analysis\n+Only anonymous evidence.\n*** End Patch'
+        self.assertEqual(self.call('apply_patch',{'input':patch}),{})
+        self.assertIn('hookSpecificOutput',self.call('Read',{'file_path':self.origin}))
+        self.assertIn('hookSpecificOutput',self.call('Bash',{'command':f'cat {self.origin}'}))
+
+    def test_patch_must_not_overwrite_input_escape_cwd_or_follow_symlink(self):
+        (self.root/'existing.md').write_text('original')
+        (self.root/'linked.md').symlink_to(self.root/'existing.md')
+        for name in [str(self.root/'existing.md'),str(self.root/'linked.md'),str(self.root/'../outside.md'),self.origin]:
+            patch=f'*** Begin Patch\n*** Add File: {name}\n+Synthetic\n*** End Patch'
+            self.assertIn('hookSpecificOutput',self.call('apply_patch',{'input':patch}))
+
+    def test_patch_does_not_allow_update_or_delete(self):
+        patch=f'*** Begin Patch\n*** Delete File: {self.origin}\n*** End Patch'
+        self.assertIn('hookSpecificOutput',self.call('apply_patch',{'input':patch}))
+
+    def test_generated_write_requires_successful_anonymous_input(self):
+        value=gate.json.loads(self.marker.read_text());value['prepared']=[];gate.save_state(self.marker,value)
+        self.assertIn('hookSpecificOutput',self.call('Write',{'file_path':str(self.root/'output.md'),'content':'test'}))
+
+    def test_normalized_patch_command_and_post_hook(self):
+        target=self.root/'analysis.html';patch=f'*** Begin Patch\n*** Add File: {target}\n+<p>Synthetic anonymous result</p>\n*** End Patch'
+        args={'command':patch}
+        self.assertEqual(self.call('Bash',args),{})
+        target.write_text('<p>Synthetic anonymous result</p>\n')
+        self.assertEqual(self.call('Bash',args,'PostToolUse'),{})
+        self.assertIn('hookSpecificOutput',self.call('Bash',args))
+
+    def test_successful_read_does_not_allow_failed_or_unknown_artifact(self):
+        self.assertIn('hookSpecificOutput',self.call('mcp__local_privacy__read_prepared',{'artifact_id':'b'*32+'-1.csv'}))
+
+    def test_private_display_still_blocks_output_to_private_path(self):
+        target=gate.PRIVATE_ROOT/'output.md'
+        self.assertIn('hookSpecificOutput',self.call('Write',{'file_path':str(target),'content':'test'}))

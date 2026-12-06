@@ -21,14 +21,14 @@ import tempfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
-ENGINE = ROOT / 'runtime' / 'v1.15.7'
+ENGINE = ROOT / 'runtime' / 'v1.15.8'
 sys.path.insert(0, str(ENGINE / 'src'))
 from privacy_data_agent.anonymizer import anonymize_dataframe
 from privacy_data_agent.detectors import detect_column_entity_type, detect_optional_column_entity_type
 from privacy_data_agent.identity_store import UnifiedIdentityStore
 from privacy_data_agent.models import MappingFile
 
-VERSION = '1.15.7'
+VERSION = '1.15.8'
 DEFAULT_STATE = Path.home() / '.local' / 'share' / 'ai-file-privacy'
 PYTHON = sys.executable
 NODE = shutil.which('node') or '/opt/homebrew/bin/node'
