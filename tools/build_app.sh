@@ -33,6 +33,8 @@ cp "$PROJECT_DIR/mac/"*.command "$RELEASE_APP/mac/"
 cp "$PROJECT_DIR/windows/"*.bat "$RELEASE_APP/windows/"
 mkdir -p "$RELEASE_APP/docs"
 cp "$PROJECT_DIR/docs/document-preparation.md" "$RELEASE_APP/docs/"
+mkdir -p "$RELEASE_APP/tools/desktop_gateway"
+cp "$PROJECT_DIR/tools/desktop_gateway/"*.py "$PROJECT_DIR/tools/desktop_gateway/"*.md "$RELEASE_APP/tools/desktop_gateway/"
 echo "   ✓ Source synced"
 
 # ── Clean fat directories before packaging ─────────────────────────────

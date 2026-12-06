@@ -36,6 +36,7 @@ if errorlevel 1 (
 
 echo ========================================
 echo Privacy Data Agent - Windows Install
+echo OCR optional: local Tesseract with chi_sim and eng data. Set TESSDATA_PREFIX if needed.
 echo ========================================
 echo.
 

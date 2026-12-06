@@ -1086,7 +1086,7 @@ wheels = [
 
 [[package]]
 name = "privacy-data-agent"
-version = "1.15.6"
+version = "1.15.7"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },

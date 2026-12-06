@@ -43,6 +43,7 @@ class EmployeeIdentityResolver:
         self.by_id = {}
         self.by_email = {}
         self.by_number = {}
+        self.anchor_locations = {}
         for person in people:
             if person.employee_id:
                 if person.employee_id in self.by_id:
@@ -159,11 +160,26 @@ class EmployeeIdentityResolver:
             by_email = self.by_email.get(email)
             by_number = self.by_number.get(number)
             anchors = {p.key for p in (by_id, by_email, by_number) if p is not None}
-            if len(anchors) > 1:
-                raise IdentityReviewError("待核验：工号和邮箱指向不同员工，禁止自动合并。")
             person = by_id or by_email or by_number
-            if person is not None and employee_id and person.employee_id and person.employee_id != employee_id:
-                raise IdentityReviewError("待核验：同一邮箱对应不同工号，禁止自动合并。")
+            different_id = person is not None and employee_id and person.employee_id and person.employee_id != employee_id
+            if len(anchors) > 1 or different_id:
+                matched = [(field, value) for found, field, value in (
+                    (by_id, "工号", employee_id), (by_email, "邮箱", email), (by_number, "证件号", number),
+                ) if found is not None]
+                if len(anchors) > 1:
+                    reason = "和".join(field for field, _ in matched) + "指向不同员工"
+                else:
+                    reason = f"同一{'邮箱' if by_email is not None else '证件号'}对应不同工号"
+                position = self._location(row_index, [*ids, *emails, *numbers], location)
+                sources = "；".join(
+                    f"{field}：{self.anchor_locations.get((field, value), '已登记的人员基准（统一编号库或历史匹配文件）')}"
+                    for field, value in matched
+                )
+                raise IdentityReviewError(
+                    f"待核验：{position}，{reason}，禁止自动合并。冲突来源：{sources}。"
+                    "请核对当前记录与冲突来源的工号、员工邮箱或证件号，确认属于同一人员后修正原表；"
+                    "若原表无误，请核查人员基准。"
+                )
             if person is None:
                 person = EmployeeIdentity(key=uuid4().hex, employee_id=employee_id)
                 self.people.append(person)
@@ -176,6 +192,9 @@ class EmployeeIdentityResolver:
             if email and email not in person.emails:
                 person.emails.append(email)
                 self.by_email[email] = person
+            for candidates, field in ((ids, "工号"), (emails, "邮箱"), (numbers, "证件号")):
+                for column, value in candidates.items():
+                    self.anchor_locations.setdefault((field, value), self._location(row_index, [column], location))
             if name_values:
                 name = next(iter(name_values.values()))
                 if re.search(r"[、，；,;/|]", name):

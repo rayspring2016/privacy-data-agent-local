@@ -69,3 +69,39 @@ def test_batch_page_continues_after_unresolved_employee(tmp_path, monkeypatch):
     with zipfile.ZipFile(BytesIO(batch["consolidated_zip"])) as archive:
         assert any(name.startswith("03_") and name.endswith("_anonymized.xlsx") for name in archive.namelist())
         assert not any(name.startswith("02_") and name.endswith("_anonymized.xlsx") for name in archive.namelist())
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_identity_conflict_location_is_visible_on_page(tmp_path, monkeypatch, batch):
+    from privacy_data_agent.web_helpers import anonymize_upload
+
+    registry = tmp_path / "private/mapping.local.json"
+    monkeypatch.setattr(identity_store, "identity_mapping_path", lambda: registry)
+    headers = "姓名,工号,邮箱\n"
+    good = (headers + "张三,000123,one@example.com\n").encode()
+    anonymize_upload("baseline.csv", good, consistent_ids=True)
+    before = registry.read_bytes()
+    app = AppTest.from_file(str(Path(__file__).parents[1] / "src/privacy_data_agent/web_app.py")).run()
+    bad = BytesIO((headers + "李四,000124,one@example.com\n").encode())
+    bad.name = "conflict.csv"
+    files = [bad]
+    if batch:
+        valid = BytesIO(good)
+        valid.name = "valid.csv"
+        files.append(valid)
+    app.session_state["anonymize_files"] = files
+    app.session_state["processing"] = True
+    app.run()
+
+    assert not app.exception
+    messages = "\n".join(item.value for item in (app.text if batch else app.error))
+    assert "第 1 条数据（B、C 列）" in messages
+    assert "同一邮箱对应不同工号" in messages
+    assert "已登记的人员基准" in messages
+    assert "请核对" in messages
+    assert not any(value in messages for value in ("张三", "李四", "000123", "000124", "one@example.com"))
+    if batch:
+        assert app.session_state.anonymize_batch_result["files_processed"] == 1
+    else:
+        assert app.session_state.anonymize_result is None
+        assert registry.read_bytes() == before

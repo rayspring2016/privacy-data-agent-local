@@ -2,6 +2,10 @@
 from dataclasses import dataclass
 from io import BytesIO
 import re
+from collections import Counter
+from pathlib import Path
+import os
+import shutil
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 
@@ -48,12 +52,33 @@ def validate_document_rules(rules=None):
     return {'mode': rules['mode'], 'terms': terms}
 
 
+def _ocr_pdf_page(page):
+    """OCR stays in process; missing engines/languages never publish partial text."""
+    try:
+        executable = shutil.which('tesseract')
+        tessdata = os.environ.get('TESSDATA_PREFIX')
+        if not tessdata and executable:
+            tessdata = str(Path(executable).resolve().parents[1] / 'share/tessdata')
+            if not Path(tessdata).is_dir():
+                tessdata = str(Path(executable).parent.parent / 'share/tessdata')
+        if not tessdata or not all((Path(tessdata) / (lang + '.traineddata')).is_file()
+                                   for lang in ('chi_sim', 'eng')):
+            raise ValueError('DOCUMENT_OCR_REQUIRED')
+        tp = page.get_textpage_ocr(language='chi_sim+eng', dpi=300, full=False, tessdata=tessdata)
+        text = page.get_text('text', textpage=tp, sort=True).strip()
+        if not text:
+            raise ValueError('DOCUMENT_OCR_REQUIRED')
+        return text
+    except Exception:
+        raise ValueError('DOCUMENT_OCR_REQUIRED') from None
+
+
 def extract_document_text(content, suffix):
     try:
         if suffix == '.docx':
             with ZipFile(BytesIO(content)) as archive:
                 names = archive.namelist()
-                if any(name.startswith(('word/media/', 'word/embeddings/')) for name in names):
+                if any(name.startswith('word/embeddings/') for name in names):
                     raise ValueError('DOCUMENT_OCR_REQUIRED')
                 parts = ['word/document.xml'] + sorted(name for name in names if re.fullmatch(
                     r'word/(?:header\d+|footer\d+|footnotes|endnotes|comments)\.xml', name))
@@ -65,6 +90,16 @@ def extract_document_text(content, suffix):
                         elif node.tag in {W + 't', W + 'delText'}: output.append(node.text or '')
                         elif node.tag in {W + 'br', W + 'cr'}: output.append('\n')
                         elif node.tag == W + 'tab': output.append('\t')
+                for name in names:
+                    if not name.startswith('word/media/') or name.endswith('/'):
+                        continue
+                    try:
+                        import fitz
+                        with fitz.open(stream=archive.read(name)) as image:
+                            with fitz.open(stream=image.convert_to_pdf(), filetype='pdf') as rendered:
+                                output.append('\n' + _ocr_pdf_page(rendered[0]))
+                    except Exception:
+                        raise ValueError('DOCUMENT_OCR_REQUIRED') from None
                 text = ''.join(output).strip()
         elif suffix == '.pdf':
             import fitz
@@ -73,8 +108,9 @@ def extract_document_text(content, suffix):
                 pages = []
                 for page in document:
                     if page.get_images(full=True) or any(block['type'] == 1 for block in page.get_text('dict')['blocks']):
-                        raise ValueError('DOCUMENT_OCR_REQUIRED')
-                    pages.append(page.get_text('text', sort=True).strip())
+                        pages.append(_ocr_pdf_page(page))
+                    else:
+                        pages.append(page.get_text('text', sort=True).strip())
                 text = '\n\n'.join(pages).strip()
         else:
             raise ValueError('DOCUMENT_UNSUPPORTED')
@@ -94,7 +130,11 @@ def _automatic_spans(text, mask_salary=True):
         if kind == EntityType.SALARY and not mask_salary: continue
         for match in pattern.finditer(clear):
             start, end = match.span(1)
-            value = match.group(1).strip()
+            raw = match.group(1)
+            value = raw.strip()
+            if not value or (kind == EntityType.BANK_ACCOUNT and not any(c.isdigit() for c in value)):
+                continue
+            start += len(raw) - len(raw.lstrip())
             spans.append((start, start + len(value), kind, value))
     return spans
 
@@ -109,7 +149,9 @@ def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_s
         for entry in state.entries:
             if entry.entity_type == EntityType.SALARY:
                 continue  # A previous salary amount must not mask an unrelated quantity.
-            if entry.original and not TOKEN.search(entry.original):
+            if (entry.original and not TOKEN.search(entry.original)
+                    and any(start == 0 and end == len(entry.original) and kind == entry.entity_type
+                            for start, end, kind, _ in _automatic_spans(entry.original, mask_salary))):
                 known.setdefault(entry.original, set()).add(entry.token)
         # Reuse prior identities only where the original has a unique token.
         for original in known:
@@ -140,7 +182,12 @@ def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_s
 
 def audit_document_text(text, rules=None, mask_salary=True):
     rules = validate_document_rules(rules)
-    clear = TOKEN.sub(' ', text)
-    if any(term in clear for term in rules['terms']): raise ValueError('DOCUMENT_AUDIT_FAILED')
-    if rules['mode'] != 'custom' and _automatic_spans(clear, mask_salary):
-        raise ValueError('DOCUMENT_AUDIT_FAILED')
+    clear = TOKEN.sub(lambda match: ' ' * len(match.group()), text)
+    counts = Counter({'custom_term': sum(term in clear for term in rules['terms'])})
+    if rules['mode'] != 'custom':
+        counts.update(str(kind) for _, _, kind, _ in _automatic_spans(clear, mask_salary))
+    counts = {kind: count for kind, count in counts.items() if count}
+    if counts:
+        error = ValueError('DOCUMENT_AUDIT_FAILED')
+        error.diagnostics = counts
+        raise error
