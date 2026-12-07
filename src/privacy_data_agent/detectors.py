@@ -472,7 +472,7 @@ def _looks_like_person_column(normalized_column_name: str) -> bool:
         "国际业务销售", "会员成功", "会员ka",
     } or normalized_column_name.endswith(("销售经理", "区域经理")):
         return True
-    return normalized_column_name.endswith("人")
+    return re.search(r"人(?:\s*\d+)?$", normalized_column_name) is not None
 
 
 def detect_header_row(raw_rows: list[list[str]]) -> int:
