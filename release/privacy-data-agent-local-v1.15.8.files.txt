@@ -8,6 +8,7 @@ privacy-data-agent-local/tools/desktop_gateway/document_gateway.py
 privacy-data-agent-local/tools/desktop_gateway/desktop_hook.py
 privacy-data-agent-local/tools/desktop_gateway/README.md
 privacy-data-agent-local/tools/desktop_gateway/test_desktop_hook.py
+privacy-data-agent-local/tools/desktop_gateway/test_anonymous_outputs.py
 privacy-data-agent-local/tools/desktop_gateway/test_gateway_diagnostics_1206.py
 privacy-data-agent-local/CHANGELOG.md
 privacy-data-agent-local/.streamlit/

@@ -21,7 +21,7 @@ LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
 RULE = ('LOCAL_PRIVACY_REQUIRED：仅对本次敏感原始输入先调用 local_privacy.prepare_file，再 read_prepared。'
         '用户明确要求本次指定输入不脱敏时按其指令直接读取；已确认无需脱敏、已脱敏或空白模板不重复处理。'
-        '普通 Read 可读批准模板，Bash 自动进入本次文件范围的受控环境。'
+        '普通 Read 可读批准模板，脚本自动进入本次文件范围的受控环境。'
         '敏感原件禁止由普通工具读取；失败即停止依赖该输入的处理，不回退原文。未知输入只确认该文件性质。'
         '新任务不继承锁定，输出不反向触发输入预处理；附件、粘贴、截图不在本地预处理范围内。')
 
@@ -276,8 +276,16 @@ def private_display_denied(event):
     return local_display_active() and bool(re.search(r'cua|computer|browser|node_repl', tool, re.I))
 
 
+def available_prepared(value):
+    failures = set(value.get('failed_inputs', ['*'] if value.get('failed') else []))
+    artifacts = value.get('artifacts', {})
+    return [path for path in value.get('prepared', []) if Path(path).name in artifacts
+            and '*' not in failures and artifacts[Path(path).name] not in failures
+            and (not failures or artifacts[Path(path).name] is not None)]
+
+
 def scoped_files(value):
-    return [item['path'] for item in value.get('inputs', []) if item['role'] in {'safe', 'template', 'code'}] + value.get('prepared', [])
+    return [item['path'] for item in value.get('inputs', []) if item['role'] in {'safe', 'template', 'code'}] + available_prepared(value)
 
 
 def freeze_input(path, cache, identity=None, digest=None):
@@ -315,7 +323,7 @@ def run_scoped(marker, command, revision):
     safe = importlib.util.module_from_spec(spec); spec.loader.exec_module(safe)
     value = json.loads(marker.read_text())
     if value.get('revision') != revision: raise ValueError('TASK_SCOPE_CHANGED')
-    if value.get('failed') or not scoped_files(value): raise ValueError('TASK_INPUT_NOT_READY')
+    if not scoped_files(value) or value.get('failed') and not available_prepared(value): raise ValueError('TASK_INPUT_NOT_READY')
     task = marker.parent / 'tasks' / marker.stem
     for path in [task, *task.parents]:
         if path.is_symlink(): raise ValueError('LINKED_TASK_DIRECTORY')
@@ -339,7 +347,7 @@ def run_scoped(marker, command, revision):
         aliases[path] = str(snapshot)
         for literal in {path, json.dumps(path, ensure_ascii=True)[1:-1]}:
             command = command.replace(literal, str(snapshot))
-    ready = not value.get('implicit_pending') and not any(v['role'] in {'sensitive', 'unknown'} and not v.get('ready') for v in value.get('inputs', []))
+    ready = bool(available_prepared(value)) or (not value.get('implicit_pending') and not any(v['role'] in {'sensitive', 'unknown'} and not v.get('ready') for v in value.get('inputs', [])))
     if ready:
         for name in value.get('outputs', []):
             output = Path(name)
@@ -388,7 +396,7 @@ def download_controls_only(tool, args):
 
 def anonymous_output(event, value, marker):
     """Only create plain-text outputs; never execute code or alter existing files."""
-    if not value.get('prepared'):
+    if not available_prepared(value):
         return False
     tool, args = event.get('tool_name', ''), event.get('tool_input', {})
     if isinstance(args, str):
@@ -431,7 +439,7 @@ def anonymous_output(event, value, marker):
     expected = {}
     for name, content in outputs.items():
         path = Path(name) if Path(name).is_absolute() else root / name
-        if '..' in path.parts or path.suffix.lower() not in {'.md', '.html', '.txt'}:
+        if '..' in path.parts or path.suffix.lower() not in {'.md', '.html', '.txt', '.csv'}:
             return False
         if not path.is_relative_to(root) or protected_path(path) or str(path) in inputs or str(path) in value.get('prepared', []):
             return False
@@ -538,15 +546,16 @@ def _hook(event, state):
                         'mcp__ccd_turn__update_plan', 'mcp__ccd_turn__wrap_up', 'mcp__ccd_session__mark_chapter',
                         'mcp__codex_app__update_running_summary', 'mcp__codex_app__set_thread_title'}:
                 return {}
-            if tool == 'Bash' and scoped_files(value) and not value.get('failed'):
+            if tool in {'Bash', 'exec_command', 'functions.exec_command'} and scoped_files(value) and (not value.get('failed') or available_prepared(value)):
                 if kind == 'PostToolUse': return {}
                 command = args.get('command', args.get('cmd'))
                 if not isinstance(command, str): return block(event)
                 runner = shlex.join([sys.executable, '-I',
                                      str(Path(__file__).resolve()), '--scoped-exec', str(marker),
                                      command, value['revision']])
-                updated = dict(args); updated['command'] = runner
-                if 'cmd' in updated: updated['cmd'] = runner
+                updated = dict(args); updated['command' if tool == 'Bash' else 'cmd'] = runner
+                for key in ('command', 'cmd'):
+                    if key in updated: updated[key] = runner
                 return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
             if kind == 'PreToolUse' and tool == 'Read':
                 requested = args.get('file_path', args.get('path', ''))

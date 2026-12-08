@@ -338,7 +338,7 @@ class PartialBatchOutputTests(unittest.TestCase):
         self.artifact='a'*32+'-1.csv'
         gate.save_state(self.marker,{'required':True,'failed':True,'failed_inputs':[self.origin],
             'inputs':[{'path':self.origin,'role':'sensitive','ready':False},{'path':self.good,'role':'sensitive','ready':True}],
-            'prepared':[str(self.root/'anonymous.csv')],'artifacts':{self.artifact:self.good}})
+            'prepared':[str(self.root/self.artifact)],'artifacts':{self.artifact:self.good}})
 
     def call(self,tool,args,kind='PreToolUse'):
         return gate.hook({'hook_event_name':kind,'session_id':self.session,'cwd':str(self.root),
