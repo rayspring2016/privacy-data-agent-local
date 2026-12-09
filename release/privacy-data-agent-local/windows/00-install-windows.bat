@@ -36,7 +36,7 @@ if errorlevel 1 (
 
 echo ========================================
 echo Privacy Data Agent - Windows Install
-echo OCR optional: local Tesseract with chi_sim and eng data. Set TESSDATA_PREFIX if needed.
+echo OCR: local RapidOCR for scanned pages and document images; bundled models, no runtime downloads.
 echo ========================================
 echo.
 
@@ -118,7 +118,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-".venv\Scripts\python.exe" -m pip install --upgrade --only-binary=:all: "cryptography>=42.0.0" "openpyxl>=3.1.2" "pandas>=2.2.0" "pydantic>=2.7.0" "python-docx>=1.1.0" "python-pptx>=0.6.23" "streamlit>=1.35.0,<2" "typer>=0.12.3" "pypdf>=5.0.0" "PyMuPDF>=1.24.0"
+".venv\Scripts\python.exe" -m pip install --upgrade --only-binary=:all: "cryptography>=42.0.0" "openpyxl>=3.1.2" "pandas>=2.2.0" "pydantic>=2.7.0" "python-docx>=1.1.0" "python-pptx>=0.6.23" "streamlit>=1.35.0,<2" "typer>=0.12.3" "pypdf>=5.0.0" "PyMuPDF>=1.24.0" "rapidocr==3.10.0" "onnxruntime==1.32.0"
 if errorlevel 1 (
   echo Failed to install binary package dependencies.
   echo This usually means Python is too new or pip cannot access prebuilt Windows wheels.

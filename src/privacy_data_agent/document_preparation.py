@@ -3,9 +3,6 @@ from dataclasses import dataclass
 from io import BytesIO
 import re
 from collections import Counter
-from pathlib import Path
-import os
-import shutil
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 
@@ -53,19 +50,20 @@ def validate_document_rules(rules=None):
 
 
 def _ocr_pdf_page(page):
-    """OCR stays in process; missing engines/languages never publish partial text."""
+    """Preserve native text and OCR displayed image regions entirely locally."""
     try:
-        executable = shutil.which('tesseract')
-        tessdata = os.environ.get('TESSDATA_PREFIX')
-        if not tessdata and executable:
-            tessdata = str(Path(executable).resolve().parents[1] / 'share/tessdata')
-            if not Path(tessdata).is_dir():
-                tessdata = str(Path(executable).parent.parent / 'share/tessdata')
-        if not tessdata or not all((Path(tessdata) / (lang + '.traineddata')).is_file()
-                                   for lang in ('chi_sim', 'eng')):
-            raise ValueError('DOCUMENT_OCR_REQUIRED')
-        tp = page.get_textpage_ocr(language='chi_sim+eng', dpi=300, full=False, tessdata=tessdata)
-        text = page.get_text('text', textpage=tp, sort=True).strip()
+        from privacy_data_agent.local_ocr import ocr_image
+        import fitz
+        parts = [page.get_text('text', sort=True).strip()]
+        for block in page.get_text('dict')['blocks']:
+            if block['type'] != 1:
+                continue
+            region = fitz.Rect(block['bbox']) & page.rect
+            if region.is_empty:
+                raise ValueError('DOCUMENT_OCR_REQUIRED')
+            image = page.get_pixmap(dpi=150, clip=region, colorspace=fitz.csRGB, alpha=False)
+            parts.append(ocr_image(image.tobytes('png')))
+        text = '\n'.join(part for part in parts if part).strip()
         if not text:
             raise ValueError('DOCUMENT_OCR_REQUIRED')
         return text

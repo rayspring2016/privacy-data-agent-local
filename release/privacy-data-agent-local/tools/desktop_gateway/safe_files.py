@@ -38,7 +38,7 @@ SRT = ROOT / 'vendor' / 'node_modules' / '@anthropic-ai' / 'sandbox-runtime' / '
 HIDDEN = '[本地已隐藏]'
 NUMERIC = {'金额', '数量', '销售额', '合同金额', '回款金额', '单价', '比例', '人数', 'amount', 'quantity', 'count', 'rate', 'price'}
 TOKEN = re.compile(r'PDA_(?:REVIEW_)?[A-F0-9]{16}')
-POLICY_FIELDS = ('salary', 'payroll_period', 'salary_labels')
+POLICY_FIELDS = ('salary', 'payroll_period', 'salary_labels', 'business_context')
 FILE_POLICY_PATH = ROOT / 'file-policies.json'
 PERIOD_HEADERS = {
     'payroll_year': {'年份', '年度', '年', '所属年份', '所属年度', '薪资年份', '薪资年度', '工资年度', 'year'},
@@ -48,6 +48,8 @@ PERIOD_HEADERS = {
 }
 PERIOD_LABELS = {'payroll_year': '所属年份', 'payroll_month': '所属月份', 'payroll_period': '薪资所属年月'}
 SALARY_LABELS = {
+    '预测成本', '预计成本', '预估成本', '预计优化成本', '预计补偿成本', '预测优化成本',
+    'n+1', '测算n+1', '预计n+1',
     '工资', '薪资', '薪酬', '基本工资', '岗位工资', '固定工资', '标准工资', '工资标准', '计薪工资',
     '应发工资', '实发工资', '税前工资', '税后工资', '应发合计', '实发合计', '应发总额', '实发总额',
     '应付工资', '实付工资', '工资总额', '薪资总额', '薪酬总额', '月薪', '年薪', '底薪',
@@ -65,6 +67,92 @@ FINANCIAL_TERMS = ('公司','企业','单位','个人','当月','本月','实际
                    '基数','缴费','缴纳','承担','部分','金额','合计','总额','总','支出','费用','成本',
                    '人力','人工','用工','所得税','个税','税前','税后','税','补贴','津贴','福利',
                    '计提','补发','扣款','扣除','加班费','加班','元','含','不含','的','及','和')
+
+BUSINESS_CONTEXT_LABELS = {
+    '岗位', '岗位名称', '职位', '职位名称', '职务', '职级',
+    '工作职责', '岗位职责', '职责', '价值产出', '工作产出', '交付物',
+    '优化原因', '调整原因', '本次调整原因', '优化方式', '调整类型',
+    '效率数据', '评估依据', '具体事例', '评估依据／具体事例',
+    '绩效', '绩效评价', '年度绩效', '入职时间', '入职日期', '司龄', '年龄',
+    '交接安排', '承接安排', '转岗原因', '转岗安排', '审批状态', '沟通状态',
+    '优化理由', '优化依据', '评估意见', '调整建议', '优化建议', '说明', '备注',
+    '是否优化', '人员状态', '优化时间', '调整时间', '预计离职时间', '拟离职时间',
+}
+
+
+def business_context_label(header):
+    label = str(header).strip()
+    if label in BUSINESS_CONTEXT_LABELS or re.fullmatch(
+            r'(?:\d{2}|\d{4})年?(?:年度|H[12]|Q[1-4]|上半年|下半年)?绩效', label, re.I):
+        return label
+    return None
+
+
+def table_context_policy(path, policy):
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise ValueError('INVALID_DOCUMENT_RULES')
+    try:
+        raw = source_snapshot(Path(path))
+        if len(raw) > 1024:
+            raise ValueError('INVALID_DOCUMENT_RULES')
+        profile = json.loads(raw.decode('utf-8-sig'))
+    except Exception:
+        raise ValueError('INVALID_DOCUMENT_RULES') from None
+    if profile != {'table_profile': 'hr_business_context'}:
+        raise ValueError('INVALID_DOCUMENT_RULES')
+    return validate_policy({**policy, 'business_context': 'keep'})
+
+
+def business_context_spans(text, mask_salary):
+    from privacy_data_agent.document_preparation import _automatic_spans
+    from privacy_data_agent.models import EntityType
+    return [span for span in _automatic_spans(text, mask_salary)
+            if not (span[2] == EntityType.EMPLOYEE and text[max(0, span[0]-1):span[0]+1] == '每周')]
+
+
+def audit_business_context(text, mask_salary):
+    if business_context_spans(text, mask_salary):
+        raise ValueError('PREPARED_VALUE_INVALID')
+
+
+def prepare_business_context(value, state, mask_salary, aliases):
+    from privacy_data_agent.models import EntityType
+    text = str(value)
+    if not text.strip() or text == HIDDEN or TOKEN.fullmatch(text):
+        return text
+    known = {}
+    for entry in state.entries:
+        if (entry.entity_type not in {EntityType.SALARY, EntityType.JOB_TITLE, EntityType.WORKSHEET}
+                and entry.original in aliases and not TOKEN.search(entry.original)):
+            known.setdefault(entry.original, set()).add(entry.token)
+    candidates = [(start, end, kind, original) for start, end, kind, original
+                  in business_context_spans(text, mask_salary)]
+    clear = TOKEN.sub(lambda match: ' ' * len(match.group()), text)
+    for original in known:
+        candidates.extend((*match.span(), None, original)
+                          for match in re.finditer(re.escape(original), clear))
+    prepared = text
+    for attempt in range(4):
+        if attempt:
+            text = prepared
+            candidates = business_context_spans(text, mask_salary)
+            if not candidates:
+                break
+        parts, cursor = [], 0
+        for start, end, kind, original in sorted(candidates, key=lambda item: (item[0], -(item[1] - item[0]))):
+            if start < cursor:
+                continue
+            tokens = known.get(original, set())
+            token = next(iter(tokens)) if len(tokens) == 1 else state.token_for(
+                kind or EntityType.EMPLOYEE, original,
+                identity_key='unverified:table-context:' + original
+                if kind in {None, EntityType.EMPLOYEE} else None)
+            parts.extend([text[cursor:start], token])
+            cursor = end
+        parts.append(text[cursor:])
+        prepared = ''.join(parts)
+    audit_business_context(prepared, mask_salary)
+    return prepared
 
 
 def financial_label(header):
@@ -195,7 +283,9 @@ def audit_columns(columns, headers, policy):
                           and kind == 'number' and type(label) is str and business_number_label(label) == label
                           and (not re.search(r'\d', label) or policy['payroll_period'] == 'keep'))
         metric_label = policy['salary_labels'] == 'keep' and kind == 'business_metric' and label == '指标'
-        if not salary_label and not period_label and not business_label and not metric_label:
+        context_label = (policy['business_context'] == 'keep' and kind == 'business_context'
+                         and type(label) is str and business_context_label(label) == label)
+        if not salary_label and not period_label and not business_label and not metric_label and not context_label:
             raise ValueError('INVALID_HEADERS')
     return columns
 
@@ -245,6 +335,8 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None):
         raise ValueError('PREPARED_VALUE_INVALID')
     if 'business_metric' in kinds and policy['salary_labels'] != 'keep':
         raise ValueError('PREPARED_VALUE_INVALID')
+    if 'business_context' in kinds and policy['business_context'] != 'keep':
+        raise ValueError('PREPARED_VALUE_INVALID')
     for row in rows:
         for value, kind in zip(row, kinds):
             if value in {'', HIDDEN} or TOKEN.fullmatch(value):
@@ -252,6 +344,9 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None):
             if kind == 'document_text':
                 from privacy_data_agent.document_preparation import audit_document_text
                 audit_document_text(value, document_rules, policy['salary'] != 'keep')
+                continue
+            if kind == 'business_context':
+                audit_business_context(value, policy['salary'] != 'keep')
                 continue
             if kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value):
                 continue
@@ -311,7 +406,8 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
     if source.suffix.lower() in {'.docx', '.pdf'}:
         from document_gateway import prepare_document
         return prepare_document(source, snapshot, state, policy, document_rules_path)
-    if document_rules_path is not None: raise ValueError('INVALID_DOCUMENT_RULES')
+    if document_rules_path is not None:
+        policy = table_context_policy(document_rules_path, policy)
     tables = []
     if source.suffix.lower() == '.csv':
         tables.append(pd.read_csv(io.BytesIO(snapshot), dtype=str, keep_default_na=False))
@@ -324,7 +420,8 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
             workbook_tables = importlib.reload(excel_headers).workbook_tables
             def known_header(header):
                 return (detect_column_entity_type(header) or detect_optional_column_entity_type(header)
-                        or financial_label(header) or payroll_kind(header) or business_number_label(header))
+                        or financial_label(header) or payroll_kind(header) or business_number_label(header)
+                        or policy['business_context'] == 'keep' and business_context_label(header))
             for headers, values in workbook_tables(workbook, known_header):
                 tables.append(pd.DataFrame(values, columns=headers).fillna('').astype(str))
         finally:
@@ -338,6 +435,12 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
         for table in tables:
             if table.columns.duplicated().any():
                 raise ValueError('DUPLICATE_INPUT_HEADERS')
+            aliases = set()
+            for header in table.columns:
+                entity = detect_column_entity_type(str(header))
+                if entity and entity.value not in {'salary', 'job_title'}:
+                    for value in table[header]:
+                        aliases.update(part.strip() for part in re.split(r'[、,，;；]', str(value)) if part.strip())
             kinds = []
             labels, preserved = [], {}
             for column_index, header in enumerate(table.columns):
@@ -349,7 +452,13 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
                         payroll_value(value, 'payroll_period') not in {'', HIDDEN} for value in table[header]):
                     period = 'payroll_period'
                 kind = detect_column_entity_type(str(header)) or detect_optional_column_entity_type(str(header))
-                if period and policy['payroll_period'] == 'keep':
+                context_label = business_context_label(header)
+                if context_label and policy['business_context'] == 'keep' and not confirmed_label:
+                    kinds.append('business_context')
+                    labels.append(context_label)
+                    preserved[column_index] = table[header].astype(str).tolist()
+                    table[header] = HIDDEN
+                elif period and policy['payroll_period'] == 'keep':
                     kinds.append(period)
                     labels.append(PERIOD_LABELS[period])
                     preserved[column_index] = [payroll_value(value, period) for value in table[header]]
@@ -381,13 +490,19 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
                                          allow_unverified_people=True, anonymize_job_title=True,
                                          anonymize_salary=policy['salary'] != 'keep')
             combined = masked.mapping
+            from privacy_data_agent.anonymizer import AnonymizerState
+            context_state = AnonymizerState(seed_mapping=combined)
             rows = []
             for row_index, row in enumerate(masked.dataframe.fillna('').astype(str).values.tolist()):
                 row = [preserved[index][row_index] if index in preserved else value for index, value in enumerate(row)]
+                row = [prepare_business_context(value, context_state, policy['salary'] != 'keep', aliases)
+                       if kind == 'business_context' else value for value, kind in zip(row, kinds)]
                 rows.append([value if not value or TOKEN.fullmatch(value) or kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value)
                              or kind in PERIOD_LABELS and payroll_value(value, kind) == value
                              or kind == 'business_metric' and business_metric_value(value) == value
+                             or kind == 'business_context'
                              else HIDDEN for value, kind in zip(row, kinds)])
+            combined = context_state.to_mapping_file()
             audit_prepared(rows, kinds, policy)
             headers = [f'field_{index+1}_{kind}' for index, kind in enumerate(kinds)]
             columns = [{'field': field, 'kind': kind, 'label': label} for field, kind, label in zip(headers, kinds, labels)]

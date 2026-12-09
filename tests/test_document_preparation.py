@@ -77,6 +77,12 @@ def test_salary_and_account_are_masked_without_masking_business_quantity():
     assert '交付8个项目' in result.text
 
 
+def test_inline_business_word_task_is_not_masked_as_person_name():
+    result = prepare_document_text(word('处理任务不够及时；主要承担金融维度分配的常规任务。'), '.docx')
+    assert '任务' in result.text and 'PDA_' not in result.text
+    audit_document_text(result.text, result.rules)
+
+
 @pytest.mark.parametrize('rules', [{'mode': 'bad'}, {'mode': 'custom', 'terms': []}, {'mode': 'auto', 'terms': ['x']},
                                   {'mode': 'combined', 'terms': [1]}, {'mode': 'combined', 'terms': ['PDA_']},
                                   {'mode': 'auto', 'unknown': True}])

@@ -3,7 +3,7 @@ cd "$(dirname "$0")/.."
 
 echo "========================================"
 echo "Privacy Data Agent - Mac 安装"
-echo "OCR optional: install local Tesseract with chi_sim and eng data; set TESSDATA_PREFIX if needed."
+echo "扫描页和文档图片按需使用本地 RapidOCR；模型随程序提供，处理时不联网下载。"
 echo "========================================"
 echo
 
