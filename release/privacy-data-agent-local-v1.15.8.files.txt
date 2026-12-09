@@ -72,3 +72,4 @@ privacy-data-agent-local/src/privacy_data_agent/restorer.py
 privacy-data-agent-local/src/privacy_data_agent/document_ui.py
 privacy-data-agent-local/src/privacy_data_agent/web_helpers.py
 privacy-data-agent-local/src/privacy_data_agent/document_anonymizer.py
+privacy-data-agent-local/docs/gateway-maintenance-integrity.md

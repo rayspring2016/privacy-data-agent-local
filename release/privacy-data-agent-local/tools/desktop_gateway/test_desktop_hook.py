@@ -195,6 +195,27 @@ class ScopedExemptionTests(unittest.TestCase):
         self.prompt('修复脱敏Hook程序代码，不读取业务输入')
         self.assertTrue(self.allowed(self.read(Path(os.environ['HOOK_PATH']))))
 
+    def test_maintenance_rule_repair_clears_previous_failed_scope(self):
+        self.gateway_failure(self.paths[1])
+        self.prompt('修复脱敏 Hook 维护规则，仅检查程序代码和校验清单，不读取业务原件或映射')
+        self.assertFalse(self.value()['required'])
+        self.assertFalse(self.value()['failed'])
+        self.assertEqual(self.value()['inputs'], [])
+        self.assertEqual(self.call('PreToolUse', tool_name='exec_command',
+                                   tool_input={'cmd': 'true'}), {})
+
+    def test_maintenance_with_sensitive_input_still_requires_privacy(self):
+        self.gateway_failure(self.paths[1])
+        self.prompt('修复 Hook 规则，同时先脱敏读取员工原始数据 ' + str(self.paths[0]))
+        self.assertTrue(self.value()['required'])
+        self.assertFalse(self.allowed(self.read(self.paths[0])))
+
+    def test_rule_discussion_without_maintenance_keeps_failed_scope(self):
+        self.gateway_failure(self.paths[1])
+        self.prompt('解释脱敏规则，不读取业务原件或映射')
+        self.assertTrue(self.value()['failed'])
+        self.assertFalse(self.allowed(self.read(self.paths[1])))
+
     def test_no_general_tool_bypass_during_failed_data_task(self):
         self.gateway_failure(self.paths[1])
         for tool in ['Skill', 'Agent', 'Bash', 'Edit']:

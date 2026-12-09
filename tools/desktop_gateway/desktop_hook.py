@@ -161,8 +161,12 @@ def task_scope(prompt, previous):
     prior = previous.get('inputs', [])
     batch = re.search(r'(?:这|上述|以上|刚才的|本次指定的?)\s*([0-9]+|[一二三四五六七八九十两])\s*份', text)
     discussion = re.search(r'默认|规则|如果|当.*时|文件里|解释|讨论', text)
+    maintenance_only = (not required and not matches and
+                        re.search(r'修复|维护|调试|修改|检查', text) and
+                        re.search(r'程序|代码|网关|hook|配置|校验清单', text, re.I) and
+                        re.search(r'不(?:读取|读入|打开|处理).{0,6}(?:业务|原件|映射)', text))
     if not matches and prior and (not declarations.strip() or
-            re.search(r'是否|要不要|需不需要|如果|假如', text) or discussion and not batch):
+            re.search(r'是否|要不要|需不需要|如果|假如', text) or discussion and not batch and not maintenance_only):
         return dict(previous)
     if role(text) in {'safe', 'template'} and not required and prior:
         pending = [v for v in prior if v['role'] in {'sensitive', 'unknown'}]
