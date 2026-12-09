@@ -113,6 +113,8 @@ _LIST_DELIMITERS: frozenset[str] = frozenset("、，；：。\n\r\t -–—")
 # 用于名字列表段落识别的连续汉字模式（2-4字）
 _SEGMENT_RE = re.compile(r"[一-龥]{2,4}")
 
+_INLINE_BUSINESS_TERM_PREFIXES = ("任务",)
+
 
 CHINESE_NAME_RE = re.compile(r"^[一-龥]{2,4}$")
 DOCUMENT_LABEL_WORDS = frozenset(
@@ -131,7 +133,7 @@ DOCUMENT_LABEL_WORDS = frozenset(
         "样本人数", "有效人数", "平均总分", "考勤均分",
         "需求价值分", "考勤分", "中位数", "最高分",
         "最低分", "平均分", "记录数", "信号类型",
-        "出现次数", "身份脱敏", "任务周期", "优化",
+        "出现次数", "身份脱敏", "任务", "任务周期", "优化",
         "测试等待", "交付链路", "回源解读", "管理含义",
         "建议动作", "附录", "字段", "类型",
         # Department label rows that are not actual department names
@@ -198,6 +200,8 @@ def _entity_spans(text: str) -> list[tuple[int, int, EntityType, str]]:
                     if end > len(text):
                         break
                     name = text[i:end]
+                    if name.startswith(_INLINE_BUSINESS_TERM_PREFIXES):
+                        continue
                     if not (
                         CHINESE_NAME_RE.match(name)     # 全汉字
                         and _looks_like_chinese_name(name)
