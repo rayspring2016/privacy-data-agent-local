@@ -52,6 +52,76 @@ def test_email_claimed_by_two_ids_is_rejected_without_updating_registry(registry
     assert registry.read_bytes() == before
 
 
+@pytest.mark.parametrize("conflict_row,reason", [
+    (["王五", "000125", "one@example.com"], "同一邮箱对应不同工号"),
+    (["王五", "000123", "two@example.com"], "工号和邮箱指向不同员工"),
+])
+def test_anchor_conflicts_report_both_workbook_locations(registry, conflict_row, reason):
+    book = Workbook()
+    master = book.active
+    master.title = "张三的人员表"
+    master.append(["说明"])
+    master.append(["姓名", "工号", "邮箱"])
+    master.append(["张三", "000123", "one@example.com"])
+    master.append(["李四", "000124", "two@example.com"])
+    detail = book.create_sheet("王五的明细")
+    detail.append([None, "姓名", "工号", "邮箱"])
+    detail.append([None, *conflict_row])
+    stream = BytesIO()
+    book.save(stream)
+
+    with pytest.raises(ValueError) as exc:
+        anonymize_upload("people.xlsx", stream.getvalue(), consistent_ids=True, allow_unverified_people=True)
+
+    message = str(exc.value)
+    assert reason in message
+    assert "第 2 张工作表第 2 行（C、D 列）" in message
+    assert "第 1 张工作表第 3 行" in message
+    if conflict_row[1] == "000123":
+        assert "第 1 张工作表第 4 行" in message
+    assert "请核对" in message
+    assert not any(value in message for value in ["张三", "李四", *conflict_row])
+    assert not registry.exists()
+
+
+def test_anchor_conflict_with_saved_registry_reports_current_position(registry):
+    run(["张三,000123,one@example.com,销售部"])
+    before = registry.read_bytes()
+
+    with pytest.raises(ValueError) as exc:
+        run(["李四,000124,one@example.com,销售部"])
+
+    message = str(exc.value)
+    assert "第 1 条数据（B、C 列）" in message
+    assert "已登记的人员基准" in message
+    assert "同一邮箱对应不同工号" in message
+    assert not any(value in message for value in ["张三", "李四", "000123", "000124", "one@example.com"])
+    assert registry.read_bytes() == before
+
+
+def test_conflict_source_points_to_row_where_email_was_registered(registry):
+    content = ("姓名,工号,邮箱\n张三,000123,\n张三,000123,one@example.com\n李四,000124,one@example.com\n").encode()
+    with pytest.raises(ValueError) as exc:
+        anonymize_upload("people.csv", content, consistent_ids=True)
+    message = str(exc.value)
+    assert "第 3 条数据（B、C 列）" in message
+    assert "第 2 条数据（C 列）" in message
+    assert not registry.exists()
+
+
+def test_identity_number_conflict_has_location_and_correct_field_name(registry):
+    number = "110105199001011234"
+    content = f"姓名,工号,身份证号\n张三,000123,{number}\n李四,000124,{number}\n".encode()
+    with pytest.raises(ValueError) as exc:
+        anonymize_upload("people.csv", content, consistent_ids=True)
+    message = str(exc.value)
+    assert "同一证件号对应不同工号" in message
+    assert "第 2 条数据（B、C 列）" in message
+    assert "证件号：第 1 条数据（C 列）" in message
+    assert number not in message
+    assert not registry.exists()
+
+
 def test_missing_id_and_email_is_not_joined_by_name(registry):
     with pytest.raises(ValueError, match="待核验"):
         run(["张三,,,销售部"])
@@ -557,21 +627,46 @@ def test_short_customer_name_does_not_replace_part_of_existing_token(registry):
     assert out.active["B1"].value == "DATE"
 
 
-@pytest.mark.parametrize("location", ["formula_reference", "sheet_title"])
-def test_customer_name_in_formula_or_sheet_title_requires_review(registry, location):
+def test_customer_name_in_external_formula_reference_requires_review(registry):
     book = Workbook()
     book.active.append(["客户名称", "公式"])
     book.active.append(["示例科技有限公司", None])
-    if location == "formula_reference":
-        book.active["B2"] = "='[示例科技有限公司.xlsx]Sheet1'!A2"
-    else:
-        book.active.title = "示例科技有限公司"
+    book.active["B2"] = "='[示例科技有限公司.xlsx]Sheet1'!A2"
     buffer = BytesIO()
     book.save(buffer)
     with pytest.raises(ValueError, match="客户名称") as error:
         anonymize_upload("formulas.xlsx", buffer.getvalue(), consistent_ids=True)
     assert "示例科技有限公司" not in str(error.value)
     assert not registry.exists()
+
+
+@pytest.mark.parametrize('preserve', [False, True])
+def test_customer_sheet_title_and_local_reference_are_anonymized_and_restored(registry, preserve):
+    from test_lookup_identifiers import with_cache
+    from privacy_data_agent.models import MappingFile
+    from privacy_data_agent.restorer import restore_bytes
+    from zipfile import ZipFile
+    book = Workbook(); sheet = book.active; sheet.title = '示例科技有限公司'
+    sheet.append(['客户名称', '数量']); sheet.append(['示例科技有限公司', 8])
+    report = book.create_sheet('Report'); report.append(['统计', '数量'])
+    report['B2'] = "='示例科技有限公司'!B2"
+    content = with_cache(book, {'xl/worksheets/sheet2.xml': {'B2': 8}})
+    result = anonymize_upload('formulas.xlsx', content, consistent_ids=True, preserve_calculations=preserve)
+    output = load_workbook(BytesIO(result['anonymized_xlsx']))
+    title = output.worksheets[0].title
+    assert title != sheet.title and len(title) <= 31
+    assert output.worksheets[0]['A2'].value.startswith('PDA_')
+    assert output['Report']['B2'].value == f"='{title}'!B2"
+    if preserve:
+        assert load_workbook(BytesIO(result['anonymized_xlsx']), data_only=True)['Report']['B2'].value == 8
+    with ZipFile(BytesIO(result['anonymized_xlsx'])) as archive:
+        assert '示例科技有限公司'.encode() not in b'\n'.join(archive.read(name) for name in archive.namelist())
+    mapping = MappingFile.model_validate_json(result['mapping_json'])
+    assert any(entry.entity_type.value == 'worksheet' and entry.original == sheet.title for entry in mapping.entries)
+    restored = load_workbook(BytesIO(restore_bytes(result['anonymized_xlsx'], 'restored.xlsx', mapping)))
+    assert restored.worksheets[0].title == sheet.title
+    assert restored.worksheets[0]['A2'].value == '示例科技有限公司'
+    assert restored['Report']['B2'].value == "='示例科技有限公司'!B2"
 
 
 def test_customer_literal_in_formula_uses_same_token_without_changing_function(registry):

@@ -14,9 +14,14 @@ from openpyxl.formula.tokenizer import Tokenizer
 from openpyxl.pivot.cache import FieldGroup
 from openpyxl.pivot.fields import Index
 from openpyxl.workbook.properties import CalcProperties
+from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 from openpyxl.utils.cell import get_column_letter, range_boundaries, coordinate_to_tuple
 from pydantic import BaseModel, ConfigDict, Field
 
+from privacy_data_agent.workbook_identifiers import linked_identifier_cells
+from privacy_data_agent.external_snapshots import freeze_external_attributes, localize_external_lookups
+from privacy_data_agent.workbook_metadata import replace_workbook_metadata
+from privacy_data_agent.workbook_names import is_local_sheet_reference, rename_formula, rename_reference, rename_xlsx_sheets
 from privacy_data_agent.anonymizer import AnonymizerState
 from privacy_data_agent.detectors import (
     EMPLOYEE_EMAIL_HEADERS,
@@ -77,6 +82,8 @@ class WorkbookAnonymizeResult(BaseModel):
     review_items: list[dict[str, str]] = Field(default_factory=list)
     formula_count: int = 0
     external_link_count: int = 0
+    localized_external_formula_count: int = 0
+    external_value_count: int = 0
 
 
 def _parallel_identity_tables(worksheet, header_row, headers, rows):
@@ -190,20 +197,23 @@ def _identity_location(sheet_number, start, field_rows):
     return describe
 
 
-def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> bytes:
+def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]], attributes=None) -> bytes:
     """Attach original formulas to the already anonymized cached values."""
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     relationship_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
     output = BytesIO()
+    attributes = attributes or {}
     with ZipFile(BytesIO(content)) as source, ZipFile(output, "w", ZIP_DEFLATED) as target:
         metadata = ET.fromstring(source.read("xl/workbook.xml"))
         metadata.find(ns + "workbookPr").set("updateLinks", "never")
         relationships = {item.get("Id"): item.get("Target") for item in ET.fromstring(source.read("xl/_rels/workbook.xml.rels"))}
         by_path = {}
         for sheet in metadata.find(ns + "sheets"):
-            if sheet.get("name") in formulas:
+            if sheet.get("name") in formulas or sheet.get("name") in attributes:
                 path = relationships[sheet.get(relationship_ns + "id")]
-                by_path[path.lstrip("/") if path.startswith("/") else "xl/" + path] = formulas[sheet.get("name")]
+                by_path[path.lstrip("/") if path.startswith("/") else "xl/" + path] = (
+                    formulas.get(sheet.get("name"), {}), attributes.get(sheet.get("name"), {}),
+                )
         for item in source.infolist():
             data = source.read(item.filename)
             if item.filename == "xl/workbook.xml":
@@ -211,7 +221,9 @@ def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> by
             elif item.filename in by_path:
                 root = ET.fromstring(data); rows = root.find(ns + "sheetData")
                 row_map = {int(row.get("r")): row for row in rows}
-                for address, formula in by_path[item.filename].items():
+                sheet_formulas, sheet_attributes = by_path[item.filename]
+                for address in sheet_formulas.keys() | sheet_attributes.keys():
+                    formula = sheet_formulas.get(address, "")
                     number, _ = coordinate_to_tuple(address)
                     row = row_map.get(number)
                     if row is None:
@@ -225,7 +237,10 @@ def _restore_formulas(content: bytes, formulas: dict[str, dict[str, str]]) -> by
                         ET.SubElement(cell, ns + "v").text = text
                     elif cell.find(ns + "v") is None:
                         cell.set("t", "str"); ET.SubElement(cell, ns + "v")
-                    ET.SubElement(cell, ns + "f").text = formula[1:]
+                    existing = cell.find(ns + "f")
+                    if existing is not None:
+                        cell.remove(existing)
+                    ET.SubElement(cell, ns + "f", sheet_attributes.get(address, {})).text = formula[1:] if formula else None
                     cell[:] = sorted(cell, key=lambda node: node.tag != ns + "f")
                     row[:] = sorted(row, key=lambda node: coordinate_to_tuple(node.get("r"))[1])
                 rows[:] = sorted(rows, key=lambda row: int(row.get("r")))
@@ -252,31 +267,64 @@ def anonymize_xlsx_bytes(
     if FieldGroup.discretePr.expected_type is NestedInteger:
         FieldGroup.discretePr.expected_type = Index
     workbook = load_workbook(BytesIO(content))
+    formula_attributes = {}
+    for sheet in workbook:
+        for row in sheet:
+            for cell in row:
+                if isinstance(cell.value, (ArrayFormula, DataTableFormula)):
+                    formula_attributes.setdefault(sheet.title, {})[cell.coordinate] = dict(cell.value)
+                    if isinstance(cell.value, ArrayFormula):
+                        cell.value = cell.value.text
+                        cell.data_type = "f"
     if preserve_calculations:
         anonymize_salary = False
     formula_count = 0
-    original_formulas = {}
+    has_external = bool(workbook._external_links) or any(
+        cell.data_type == "f" and isinstance(cell.value, str) and "[" in cell.value
+        for sheet in workbook for row in sheet for cell in row
+    )
+    cached = load_workbook(BytesIO(content), data_only=True, read_only=True, keep_links=False) if preserve_calculations or has_external else None
+    localized_external_formula_count = 0
+    external_value_count = 0
+    if has_external:
+        headers = {sheet.title: _header_by_column(sheet, header_row or _detect_xlsx_header_row(sheet)) for sheet in workbook}
+        external_value_count = freeze_external_attributes(workbook, cached, headers)
+        localized_external_formula_count = localize_external_lookups(workbook, cached, headers)
+    formula_attributes = {
+        title: {address: value for address, value in cells.items() if workbook[title][address].data_type == "f"}
+        for title, cells in formula_attributes.items()
+    }
+    # Lookup source discovery applies to both modes, independently of cache preservation.
+    original_formulas = {
+        sheet.title: {cell.coordinate: rename_formula(cell.value, {}) for row in sheet.iter_rows() for cell in row
+                      if cell.data_type == "f" and isinstance(cell.value, str)}
+        for sheet in workbook.worksheets
+    }
+    for sheet in workbook:
+        for address, formula in original_formulas[sheet.title].items():
+            sheet[address] = formula
     external_link_count = len(workbook._external_links)
     for index, link in enumerate(workbook._external_links, 1):
         link.externalBook.sheetDataSet = None
         link.file_link.Target = f"external-source-{index:02d}.xlsx"
     if preserve_calculations:
         workbook.calculation = CalcProperties(calcMode="manual", fullCalcOnLoad=False, forceFullCalc=False, calcOnSave=False)
-        cached = load_workbook(BytesIO(content), data_only=True, read_only=True, keep_links=False)
         for sheet_number, (sheet, values) in enumerate(zip(workbook.worksheets, cached.worksheets), 1):
             for row, value_row in zip(sheet.iter_rows(), values.iter_rows()):
                 for cell, value in zip(row, value_row):
                     if cell.data_type != "f":
                         continue
-                    if not isinstance(cell.value, str):
+                    if not isinstance(cell.value, (str, DataTableFormula)):
                         raise ValueError(f"第 {sheet_number} 张工作表 {cell.coordinate} 的公式类型暂不支持核验保留。")
                     if value.value is None and value.data_type not in {"s", "str", "inlineStr"}:
                         raise ValueError(f"第 {sheet_number} 张工作表 {cell.coordinate} 缺少已保存的计算结果，请用 Excel 重新计算并保存原文件后再处理。")
-                    original_formulas.setdefault(sheet.title, {})[cell.coordinate] = cell.value
+                    if isinstance(cell.value, str):
+                        original_formulas.setdefault(sheet.title, {})[cell.coordinate] = cell.value
                     cell.value = value.value
                     if isinstance(value.value, str) and value.data_type != "e":
                         cell.data_type = "s"
                     formula_count += 1
+    if cached:
         cached.close()
     state = AnonymizerState(seed_mapping=seed_mapping, require_unique_people=require_unique_people, allow_unverified_people=allow_unverified_people)
     row_count = 0
@@ -309,6 +357,7 @@ def anonymize_xlsx_bytes(
         sheet.title: _pivot_identity_tables(sheet, number)
         for number, sheet in enumerate(workbook.worksheets, start=1)
     }
+    identifier_cells = linked_identifier_cells(workbook, original_formulas, header_row, pivots_by_sheet)
     identity_tables = {}
     if state.require_unique_people:
         for sheet_number, sheet in enumerate(workbook.worksheets, start=1):
@@ -368,6 +417,7 @@ def anonymize_xlsx_bytes(
                         table_headers, table_rows, defer_email_only=defer_email_only, location=location,
                     )
 
+    people_by_key = {person.key: person for person in state.people}
     for worksheet in workbook.worksheets:
         resolved_header_row = header_row or _detect_xlsx_header_row(worksheet)
         header_by_column = _header_by_column(worksheet, header_row=resolved_header_row)
@@ -383,11 +433,19 @@ def anonymize_xlsx_bytes(
                 person_keys.update({(position[0], start + position[1], *position[2:]): key
                                     for position, key in keys.items()})
 
+        row_ids = {}
+        for position, key in person_keys.items():
+            person = people_by_key.get(key)
+            if person and person.employee_id:
+                row_ids.setdefault(position[0], set()).add(person.employee_id)
+
         if is_label_value:
             # 左右结构：A列=标签，B列=值，用标签决定值的实体类型
             for row in worksheet.iter_rows():
                 if row and row[0].row <= resolved_header_row:
                     continue
+                if any(cell.value is not None for cell in row):
+                    row_count += 1
                 cells = list(row)
                 if len(cells) < 2:
                     continue
@@ -455,7 +513,15 @@ def anonymize_xlsx_bytes(
                         if header_by_column and cell.row <= resolved_header_row:
                             continue
                         column_name = header_by_column.get(cell.column, "")
-                    if preserve_calculations and preserve_analysis_number(cell.value, column_name):
+                    inferred_type = identifier_cells.get((worksheet.title, cell.row, cell.column))
+                    if inferred_type == EntityType.DEPARTMENT and not anonymize_department:
+                        inferred_type = None
+                    if (inferred_type is None and text in row_ids.get(cell.row, set())
+                            and detect_column_entity_type(column_name) is None
+                            and not any(term in column_name for term in ("期", "金额", "提成", "比例", "系数", "数", "率"))):
+                        inferred_type = EntityType.EMPLOYEE_ID
+                    if (preserve_calculations and preserve_analysis_number(cell.value, column_name)
+                            and inferred_type not in {EntityType.EMPLOYEE_ID, EntityType.ID_NUMBER, EntityType.BANK_ACCOUNT, EntityType.EMAIL}):
                         continue
                     if is_pass_through_column(
                         column_name,
@@ -466,7 +532,7 @@ def anonymize_xlsx_bytes(
                         keep_salary_groups=keep_salary_groups,
                     ):
                         continue
-                    column_type = detect_column_entity_type(column_name)
+                    column_type = inferred_type or detect_column_entity_type(column_name)
                     if text.lower() == column_name.lower() and column_type in {
                         EntityType.EMPLOYEE, EntityType.EMPLOYEE_ID, EntityType.EMAIL,
                     }:
@@ -535,8 +601,6 @@ def anonymize_xlsx_bytes(
         def replace_customer(match):
             return customer_tokens.get(match.group(0), match.group(0))
         for sheet_number, sheet in enumerate(workbook.worksheets, 1):
-            if customer_pattern.sub(replace_customer, sheet.title) != sheet.title:
-                raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表名称含客户名称，请先改用不含客户名称的表名。")
             for row in sheet.iter_rows():
                 for cell in row:
                     if isinstance(cell.value, str):
@@ -545,9 +609,12 @@ def anonymize_xlsx_bytes(
                             for token in formula.items:
                                 if token.subtype == "TEXT":
                                     literal = token.value[1:-1].replace('""', '"')
+                                    if is_local_sheet_reference(literal, workbook.sheetnames):
+                                        continue
                                     token.value = '"' + customer_pattern.sub(replace_customer, literal).replace('"', '""') + '"'
                                 elif token.subtype == "RANGE" and customer_pattern.sub(replace_customer, token.value) != token.value:
-                                    raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表 {cell.coordinate} 的公式引用名称含客户名称，请先调整引用名称。")
+                                    if not is_local_sheet_reference(token.value, workbook.sheetnames):
+                                        raise IdentityReviewError(f"待核验：第 {sheet_number} 张工作表 {cell.coordinate} 的公式引用名称含客户名称，请先调整引用名称。")
                             cell.value = formula.render()
                         elif cell.data_type != "f":
                             replaced = customer_pattern.sub(replace_customer, cell.value)
@@ -560,7 +627,8 @@ def anonymize_xlsx_bytes(
                         if cell.comment.author:
                             cell.comment.author = customer_pattern.sub(replace_customer, cell.comment.author)
 
-    if preserve_calculations:
+    worksheet_names = {}
+    if state.entries:
         bindings = {}
         for entry in state.entries:
             if (entry.entity_type, entry.original, entry.identity_key) in state.current_entry_keys:
@@ -606,25 +674,50 @@ def anonymize_xlsx_bytes(
                     for cell in row:
                         location = f"第 {number} 张工作表 {cell.coordinate}（文字中的姓名）"
                         replace_name = lambda match: identity_token(match.group(0), location) if match.group(0) in person_names else match.group(0)
-                        if isinstance(cell.value, str):
+                        if isinstance(cell.value, str) and cell.data_type != "f":
                             replaced = names_pattern.sub(replace_name, cell.value)
                             if replaced != cell.value:
                                 cell.value = replaced
                                 if cell.data_type == "f":
                                     cell.data_type = "s"
-                        if cell.comment:
-                            cell.comment.text = names_pattern.sub(replace_name, cell.comment.text)
-                            if cell.comment.author:
-                                cell.comment.author = names_pattern.sub(replace_name, cell.comment.author)
+        metadata_originals = {
+            entry.original for entry in state.entries
+            if entry.entity_type != EntityType.SALARY and len(entry.original) >= 2
+            and (entry.entity_type, entry.original, entry.identity_key) in state.current_entry_keys
+        }
+        metadata_pattern = text_pattern(metadata_originals)
+        if metadata_pattern or bindings:
+            replace_metadata = lambda text: metadata_pattern.sub(
+                lambda match: identity_token(match.group(0), "文件附加信息")
+                if match.group(0) in metadata_originals else match.group(0), text,
+            ) if metadata_pattern else text
+            state.used_tokens.update(title.upper() for title in workbook.sheetnames)
+            for sheet in workbook:
+                if metadata_pattern and any(match.group(0) in metadata_originals
+                                            for match in metadata_pattern.finditer(sheet.title)):
+                    worksheet_names[sheet.title] = state.token_for(
+                        EntityType.WORKSHEET, sheet.title, identity_key='worksheet:' + uuid4().hex,
+                    )
+            chart_pattern = text_pattern({original for original in bindings if len(original) >= 2})
+            replace_chart = lambda text: chart_pattern.sub(
+                lambda match: identity_token(match.group(0), "图表文字")
+                if match.group(0) in bindings else match.group(0), text,
+            )
+            replace_workbook_metadata(workbook, replace_metadata, replace_chart,
+                                      replace_reference=lambda value: rename_reference(value, worksheet_names))
         identities_pattern = text_pattern({original for original in bindings if len(original) >= 2 and not original.isdigit()})
         for number, sheet in enumerate(workbook.worksheets, 1):
             for address, original in original_formulas.get(sheet.title, {}).items():
+                if not preserve_calculations:
+                    original = sheet[address].value
                 formula = Tokenizer(original)
                 location = f"第 {number} 张工作表 {address}（公式文本条件）"
                 for token in formula.items:
                     if token.subtype != "TEXT":
                         continue
                     literal = token.value[1:-1].replace('""', '"')
+                    if is_local_sheet_reference(literal, workbook.sheetnames):
+                        continue
                     if preserve_analysis_number(literal, "金额"):
                         continue
                     if literal.strip() in bindings:
@@ -634,18 +727,28 @@ def anonymize_xlsx_bytes(
                                                          if match.group(0) in bindings else match.group(0), literal)
                     token.value = '"' + literal.replace('"', '""') + '"'
                 original_formulas[sheet.title][address] = formula.render()
+                if not preserve_calculations:
+                    sheet[address] = formula.render()
 
+    if not preserve_calculations:
+        for sheet in workbook:
+            for address, attributes in formula_attributes.get(sheet.title, {}).items():
+                if attributes['t'] == 'array':
+                    sheet[address] = ArrayFormula(ref=attributes['ref'], text=sheet[address].value)
     output = BytesIO()
     workbook.save(output)
     workbook_bytes = output.getvalue()
     if preserve_calculations:
-        workbook_bytes = _restore_formulas(workbook_bytes, original_formulas)
+        workbook_bytes = _restore_formulas(workbook_bytes, original_formulas, formula_attributes)
+    workbook_bytes = rename_xlsx_sheets(workbook_bytes, worksheet_names)
     return WorkbookAnonymizeResult(
         workbook_bytes=workbook_bytes,
         mapping=state.to_mapping_file(),
         review_items=state.review_items,
         formula_count=formula_count,
         external_link_count=external_link_count,
+        localized_external_formula_count=localized_external_formula_count,
+        external_value_count=external_value_count,
         row_count=row_count,
         preview_dataframe=_workbook_preview_dataframe(workbook_bytes, header_row=resolved_header_row, data_only=preserve_calculations),
     )
@@ -686,8 +789,20 @@ def anonymize_xlsx_file(
 
 def _detect_xlsx_header_row(worksheet) -> int:
     raw_rows: list[list[str]] = []
-    for row in worksheet.iter_rows(min_row=1, max_row=3, values_only=True):
+    for row in worksheet.iter_rows(min_row=1, max_row=min(50, worksheet.max_row), values_only=True):
         raw_rows.append([str(c) if c is not None else "" for c in row])
+    # Group titles may contain many entity keywords; prefer an actual identity header.
+    for index, values in enumerate(raw_rows, 1):
+        normalized = {value.strip().lower() for value in values}
+        if normalized & EMPLOYEE_ID_HEADERS and normalized & (PRIMARY_NAME_HEADERS | EMPLOYEE_EMAIL_HEADERS):
+            return index
+    candidates = [(sum(bool(detect_column_entity_type(value)) for value in values), index)
+                  for index, values in enumerate(raw_rows, 1)
+                  if sum(bool(value.strip()) for value in values) >= 2]
+    if candidates:
+        hits, index = max(candidates, key=lambda item: item[0])
+        if hits >= 2:
+            return index
     return detect_header_row(raw_rows)
 
 

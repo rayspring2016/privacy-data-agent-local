@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import zipfile
 import csv
+import json
+import re
+from datetime import datetime
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 from io import BytesIO, StringIO
 from pathlib import Path
 
@@ -12,6 +17,27 @@ from privacy_data_agent.anonymizer import anonymize_dataframe
 from privacy_data_agent.detectors import SalaryGroup
 from privacy_data_agent.identity_store import UnifiedIdentityStore
 from privacy_data_agent.person_identity import IdentityReviewError
+
+
+def _batch_id() -> str:
+    return datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d-%H%M%S') + '_' + uuid4().hex[:8]
+
+
+def _export_mapping(mapping: MappingFile, content: bytes, suffix: str) -> MappingFile:
+    """Export only identities referenced by this output; retain the full local registry."""
+    if zipfile.is_zipfile(BytesIO(content)):
+        with zipfile.ZipFile(BytesIO(content)) as archive:
+            chunks = [archive.read(name) for name in archive.namelist() if name.endswith('.xml')]
+    elif suffix == '.pdf':
+        import fitz
+        with fitz.open(stream=content, filetype='pdf') as document:
+            chunks = [page.get_text().encode() for page in document]
+    else:
+        chunks = [content]
+    tokens = {token.decode() for chunk in chunks for token in re.findall(rb'PDA_(?:REVIEW_)?[A-F0-9]{16}', chunk)}
+    entries = [entry for entry in mapping.entries if entry.token in tokens]
+    keys = {entry.identity_key for entry in entries if entry.identity_key}
+    return mapping.model_copy(update={'entries': entries, 'people': [person for person in mapping.people if person.key in keys]})
 
 
 def encrypt_mapping_json(mapping_json: str, key: str) -> bytes:
@@ -26,9 +52,12 @@ def decrypt_mapping_json(encrypted_bytes: bytes, key: str) -> str:
 
 def create_encrypted_zip_bundle(
     stem: str, anonymized_bytes: bytes, mapping_json: str, suffix: str, key: str, review_csv: bytes = b"",
+    export_stem: str | None = None,
 ) -> bytes:
     """Create a ZIP bundle with the mapping inside encrypted."""
-    anonymized_name = f"{stem}_anonymized{suffix}"
+    export_stem = export_stem or f"{stem}_{_batch_id()}"
+    anonymized_name = f"{export_stem}_anonymized{suffix}"
+    mapping_name = f"{export_stem}_mapping.local.json"
     if suffix == ".xlsx":
         file_desc = "脱敏后的 Excel 数据文件"
     elif suffix == ".docx":
@@ -44,22 +73,22 @@ def create_encrypted_zip_bundle(
         f"原始文件：{stem}\n\n"
         "文件清单：\n"
         f"  {anonymized_name}  — {file_desc}，可安全发送给大模型或外部\n"
-        "  mapping.local.json  — 加密匹配文件（含原始敏感信息，仅限本地保存）\n\n"
+        f"  {mapping_name}  — 加密匹配文件（含原始敏感信息，仅限本地保存）\n\n"
         "反脱敏步骤：\n"
         "  1. 打开脱敏工具，切换到「报告反脱敏」\n"
         "  2. 上传大模型返回的报告文件\n"
-        "  3. 上传本包中的 mapping.local.json\n"
+        f"  3. 上传本包中的 {mapping_name}\n"
         "  4. 输入加密密钥（工具会自动生成并显示在界面）\n"
         "  5. 点击下载，即可还原真实姓名和信息\n\n"
-        "注意：mapping.local.json 已加密，需使用相同密钥解密。\n"
-        "      密钥请务必与 mapping.local.json 一起保存在本地，勿外传。\n"
+        f"注意：{mapping_name} 已加密，需使用相同密钥解密。\n"
+        "      密钥请务必与匹配文件一起保存在本地，勿外传。\n"
     )
     if review_csv:
         readme += "\nidentity_review.csv 为待核验清单。PDA_REVIEW_ 是按出现位置生成的临时编号，不能用于跨项目人员合并。\n"
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(anonymized_name, anonymized_bytes)
-        zf.writestr("mapping.local.json", encrypted_mapping)
+        zf.writestr(mapping_name, encrypted_mapping)
         zf.writestr("README.txt", readme.encode("utf-8"))
         if review_csv:
             zf.writestr("identity_review.csv", review_csv)
@@ -126,13 +155,14 @@ def _detect_csv_header_row(text: str) -> int:
 
 def _read_uploaded_excel(buffer: BytesIO, header_row: int | None) -> pd.DataFrame:
     if header_row is None:
-        raw = pd.read_excel(buffer, header=None, nrows=3, engine="openpyxl")
-        buffer.seek(0)
-        raw_rows = [
-            [str(c) if pd.notna(c) else "" for c in raw.iloc[i].tolist()]
-            for i in range(min(3, len(raw)))
-        ]
-        header_row = detect_header_row(raw_rows)
+        from openpyxl import load_workbook
+        from privacy_data_agent.workbook_anonymizer import _detect_xlsx_header_row
+        workbook = load_workbook(buffer, read_only=True, data_only=True)
+        try:
+            header_row = _detect_xlsx_header_row(workbook.worksheets[0])
+        finally:
+            workbook.close()
+            buffer.seek(0)
     return pd.read_excel(buffer, header=max(0, header_row - 1))
 
 
@@ -270,8 +300,10 @@ def mapping_to_table_csv_bytes(mapping: MappingFile) -> bytes:
     return buffer.getvalue()
 
 
-def create_zip_bundle(stem: str, anonymized_bytes: bytes, mapping_json: str, suffix: str, review_csv: bytes = b"") -> bytes:
-    anonymized_name = f"{stem}_anonymized{suffix}"
+def create_zip_bundle(stem: str, anonymized_bytes: bytes, mapping_json: str, suffix: str, review_csv: bytes = b"", export_stem: str | None = None) -> bytes:
+    export_stem = export_stem or f"{stem}_{_batch_id()}"
+    anonymized_name = f"{export_stem}_anonymized{suffix}"
+    mapping_name = f"{export_stem}_mapping.local.json"
     if suffix == ".xlsx":
         file_desc = "脱敏后的 Excel 数据文件"
     elif suffix == ".numbers":
@@ -288,20 +320,20 @@ def create_zip_bundle(stem: str, anonymized_bytes: bytes, mapping_json: str, suf
         f"原始文件：{stem}\n\n"
         "文件清单：\n"
         f"  {anonymized_name}  — {file_desc}，可安全发送给大模型或外部\n"
-        "  mapping.local.json  — 匹配文件（含原始敏感信息，仅限本地保存）\n\n"
+        f"  {mapping_name}  — 匹配文件（含原始敏感信息，仅限本地保存）\n\n"
         "反脱敏步骤：\n"
         "  1. 打开脱敏工具，切换到「报告反脱敏」\n"
         "  2. 上传大模型返回的报告文件\n"
-        "  3. 上传本包中的 mapping.local.json\n"
+        f"  3. 上传本包中的 {mapping_name}\n"
         "  4. 点击下载，即可还原真实姓名和信息\n\n"
-        "注意：mapping.local.json 含原始敏感数据，请勿外传。\n"
+        f"注意：{mapping_name} 含原始敏感数据，请勿外传。\n"
     )
     if review_csv:
         readme += "\nidentity_review.csv 为待核验清单。PDA_REVIEW_ 是按出现位置生成的临时编号，不能用于跨项目人员合并。\n"
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(anonymized_name, anonymized_bytes)
-        zf.writestr("mapping.local.json", mapping_json.encode("utf-8"))
+        zf.writestr(mapping_name, mapping_json.encode("utf-8"))
         if review_csv:
             zf.writestr("identity_review.csv", review_csv)
         zf.writestr("README.txt", readme.encode("utf-8"))
@@ -349,6 +381,8 @@ def anonymize_upload(
     review_items = []
     formula_count = 0
     external_link_count = 0
+    localized_external_formula_count = 0
+    external_value_count = 0
     suffix = Path(filename).suffix.lower()
     if suffix == ".xlsx":
         workbook_result = anonymize_xlsx_bytes(
@@ -367,6 +401,8 @@ def anonymize_upload(
         review_items = workbook_result.review_items
         formula_count = workbook_result.formula_count
         external_link_count = workbook_result.external_link_count
+        localized_external_formula_count = workbook_result.localized_external_formula_count
+        external_value_count = workbook_result.external_value_count
         row_count = workbook_result.row_count
         anonymized_csv = workbook_result.preview_dataframe.to_csv(index=False).encode("utf-8-sig")
         anonymized_xlsx = workbook_result.workbook_bytes
@@ -397,6 +433,8 @@ def anonymize_upload(
             review_items = workbook_result.review_items
             formula_count = workbook_result.formula_count
             external_link_count = workbook_result.external_link_count
+            localized_external_formula_count = workbook_result.localized_external_formula_count
+            external_value_count = workbook_result.external_value_count
             row_count = workbook_result.row_count
             anonymized_csv = workbook_result.preview_dataframe.to_csv(index=False).encode("utf-8-sig")
             anonymized_xlsx = workbook_result.workbook_bytes
@@ -448,18 +486,21 @@ def anonymize_upload(
     mapping_json = result_mapping.model_dump_json(indent=2)
     review_csv = _review_csv_bytes(review_items)
     stem = Path(filename).stem
+    export_stem = f"{stem}_{_batch_id()}"
+    export_mapping = _export_mapping(result_mapping, anonymized_file, file_suffix)
+    export_mapping_json = export_mapping.model_dump_json(indent=2)
     new_count = len(result_mapping.entries) - (len(seed.entries) if seed else 0)
 
     # Use encrypted ZIP bundle if a key is provided; plain bundle otherwise.
     zip_bundle = (
-        create_encrypted_zip_bundle(stem, anonymized_file, mapping_json, file_suffix, encryption_key, review_csv=review_csv)
+        create_encrypted_zip_bundle(stem, anonymized_file, export_mapping_json, file_suffix, encryption_key, review_csv=review_csv, export_stem=export_stem)
         if encryption_key
-        else create_zip_bundle(stem, anonymized_file, mapping_json, file_suffix, review_csv=review_csv)
+        else create_zip_bundle(stem, anonymized_file, export_mapping_json, file_suffix, review_csv=review_csv, export_stem=export_stem)
     )
 
     # Also expose encrypted mapping JSON when key is provided (for direct download).
     encrypted_mapping_json = (
-        encrypt_mapping_json(mapping_json, encryption_key) if encryption_key else None
+        encrypt_mapping_json(export_mapping_json, encryption_key) if encryption_key else None
     )
 
     return {
@@ -467,17 +508,24 @@ def anonymize_upload(
         "entity_count": len(result_mapping.entries),
         "new_entity_count": new_count,
         "stem": stem,
+        "export_stem": export_stem,
+        "download_name": f"{export_stem}_anonymized{file_suffix}",
+        "mapping_download_name": f"{export_stem}_mapping.local.json",
+        "zip_download_name": f"{export_stem}_脱敏包.zip",
         "file_suffix": file_suffix,
         "anonymized_csv": anonymized_csv,
         "anonymized_xlsx": anonymized_file,
         "mapping_json": mapping_json,
-        "mapping_table_csv": mapping_to_table_csv_bytes(result_mapping),
+        "export_mapping_json": export_mapping_json,
+        "mapping_table_csv": mapping_to_table_csv_bytes(export_mapping),
         "zip_bundle": zip_bundle,
         "encrypted_mapping_json": encrypted_mapping_json,
         "review_count": len(review_items),
         "review_csv": review_csv,
         "formula_count": formula_count,
         "external_link_count": external_link_count,
+        "localized_external_formula_count": localized_external_formula_count,
+        "external_value_count": external_value_count,
         "preserve_calculations": preserve_calculations,
     }
 
@@ -552,11 +600,14 @@ def anonymize_batch(
     total_rows = 0
     total_new = 0
     total_all = 0
+    batch_id = _batch_id()
 
     for index, (filename, content) in enumerate(files, start=1):
         review_items = []
         formula_count = 0
         external_link_count = 0
+        localized_external_formula_count = 0
+        external_value_count = 0
         suffix = Path(filename).suffix.lower()
         output_suffix = suffix
 
@@ -584,6 +635,8 @@ def anonymize_batch(
                 review_items = wb_result.review_items
                 formula_count = wb_result.formula_count
                 external_link_count = wb_result.external_link_count
+                localized_external_formula_count = wb_result.localized_external_formula_count
+                external_value_count = wb_result.external_value_count
                 row_count = wb_result.row_count
                 anonymized_bytes = wb_result.workbook_bytes
                 preview_csv = wb_result.preview_dataframe.to_csv(index=False).encode("utf-8-sig")
@@ -636,32 +689,40 @@ def anonymize_batch(
 
         mapping_json = mapping.model_dump_json(indent=2)
         review_csv = _review_csv_bytes(review_items)
-        download_name = _unique_output_name(Path(filename).stem, output_suffix, used_output_names)
+        download_name = _unique_output_name(f"{Path(filename).stem}_{batch_id}", output_suffix, used_output_names)
+        export_stem = Path(download_name).stem.removesuffix('_anonymized')
+        export_mapping = _export_mapping(mapping, anonymized_bytes, output_suffix)
+        export_mapping_json = export_mapping.model_dump_json(indent=2)
 
         results.append({
             "stem": Path(filename).stem,
             "suffix": output_suffix,
             "download_name": download_name,
+            "export_stem": export_stem,
+            "mapping_download_name": f"{export_stem}_mapping.local.json",
             "row_count": row_count,
             "new_entity_count": new_count,
             "entity_count": len(mapping.entries),
             "anonymized_csv": preview_csv,
             "anonymized_bytes": anonymized_bytes,
             "mapping_json": mapping_json,
-            "mapping_table_csv": mapping_to_table_csv_bytes(mapping),
+            "export_mapping_json": export_mapping_json,
+            "mapping_table_csv": mapping_to_table_csv_bytes(export_mapping),
             "review_count": len(review_items),
             "review_csv": review_csv,
             "formula_count": formula_count,
             "external_link_count": external_link_count,
+            "localized_external_formula_count": localized_external_formula_count,
+            "external_value_count": external_value_count,
             "zip_bundle": (
                 create_encrypted_zip_bundle(
-                    Path(filename).stem, anonymized_bytes, mapping_json, output_suffix, encryption_key, review_csv=review_csv,
+                    Path(filename).stem, anonymized_bytes, export_mapping_json, output_suffix, encryption_key, review_csv=review_csv, export_stem=export_stem,
                 )
                 if encryption_key
-                else create_zip_bundle(Path(filename).stem, anonymized_bytes, mapping_json, output_suffix, review_csv=review_csv)
+                else create_zip_bundle(Path(filename).stem, anonymized_bytes, export_mapping_json, output_suffix, review_csv=review_csv, export_stem=export_stem)
             ),
             "encrypted_mapping_json": (
-                encrypt_mapping_json(mapping_json, encryption_key) if encryption_key else None
+                encrypt_mapping_json(export_mapping_json, encryption_key) if encryption_key else None
             ),
         })
 
@@ -673,6 +734,17 @@ def anonymize_batch(
             accumulated = MappingFile.model_validate_json(merged)
 
     final_mapping_json = accumulated.model_dump_json(indent=2) if accumulated else '{"version":1,"entries":[]}'
+    exported_tokens = {entry['token'] for result in results for entry in json.loads(result['export_mapping_json'])['entries']}
+    exported_keys = {entry.identity_key for entry in accumulated.entries if entry.token in exported_tokens} if accumulated else set()
+    export_mapping = accumulated.model_copy(update={
+        'entries': [entry for entry in accumulated.entries if entry.token in exported_tokens],
+        'people': [person for person in accumulated.people if person.key in exported_keys],
+    }) if accumulated else MappingFile()
+    export_mapping_json = export_mapping.model_dump_json(indent=2)
+    batch_stem = results[0]['stem'] if results else '批量脱敏数据包'
+    if len(results) > 1: batch_stem += f"_等{len(results)}个文件"
+    batch_stem += '_' + batch_id
+    mapping_name = f"{batch_stem}_mapping.local.json"
 
     # Build consolidated ZIP with all anonymized files + final mapping
     buf = BytesIO()
@@ -682,16 +754,17 @@ def anonymize_batch(
             if r["review_csv"]:
                 zf.writestr(Path(r["download_name"]).stem + "_identity_review.csv", r["review_csv"])
         mapping_bytes = (
-            encrypt_mapping_json(final_mapping_json, encryption_key)
+            encrypt_mapping_json(export_mapping_json, encryption_key)
             if encryption_key
-            else final_mapping_json.encode("utf-8")
+            else export_mapping_json.encode("utf-8")
         )
-        zf.writestr("mapping.local.json", mapping_bytes)
+        zf.writestr(mapping_name, mapping_bytes)
         zf.writestr(
             "README.txt",
             (
                 "批量脱敏数据包\n包含所有文件及统一匹配文件。\n"
-                + ("mapping.local.json 已加密，反脱敏时请输入同一密钥。\n" if encryption_key else "")
+                + f"本批次匹配文件：{mapping_name}\n"
+                + (f"{mapping_name} 已加密，反脱敏时请输入同一密钥。\n" if encryption_key else "")
             ).encode("utf-8"),
         )
     consolidated_zip = buf.getvalue()
@@ -703,11 +776,17 @@ def anonymize_batch(
         "total_new_entities": total_new,
         "total_entities": total_all,
         "final_mapping_json": final_mapping_json,
+        "export_mapping_json": export_mapping_json,
+        "export_stem": batch_stem,
+        "mapping_download_name": mapping_name,
+        "zip_download_name": f"{batch_stem}_脱敏数据包.zip",
         "consolidated_zip": consolidated_zip,
         "results": results,
         "review_count": sum(result["review_count"] for result in results),
         "formula_count": sum(result["formula_count"] for result in results),
         "external_link_count": sum(result["external_link_count"] for result in results),
+        "localized_external_formula_count": sum(result["localized_external_formula_count"] for result in results),
+        "external_value_count": sum(result["external_value_count"] for result in results),
         "preserve_calculations": preserve_calculations,
     }
 
@@ -717,7 +796,7 @@ def _unique_output_name(stem: str, suffix: str, used_names: set[str]) -> str:
     name = f"{base}{suffix}"
     index = 2
     while name in used_names:
-        name = f"{base}_{index}{suffix}"
+        name = f"{stem}_{index}_anonymized{suffix}"
         index += 1
     used_names.add(name)
     return name

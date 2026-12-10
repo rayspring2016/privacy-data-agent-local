@@ -17,6 +17,32 @@ from privacy_data_agent.pipeline import run_analysis
 app = typer.Typer(no_args_is_help=True)
 
 
+@app.command('prepare-document')
+def prepare_document(
+    input_path: Path = typer.Argument(..., exists=True, readable=True),
+    output_dir: Path = typer.Option(Path('runs/documents'), '--output-dir', '-o'),
+    rules_path: Path | None = typer.Option(None, '--rules', exists=True, readable=True, help='本机 JSON 词表，不通过命令行传入敏感词。'),
+    consistent_ids: bool = typer.Option(True, '--consistent-ids/--new-ids'),
+    mask_salary: bool = typer.Option(True, '--mask-salary/--keep-salary'),
+) -> None:
+    """本地处理 DOCX/PDF，仅导出匿名文本及本地配套映射。"""
+    import json
+    from privacy_data_agent.document_exports import prepare_document_upload
+    try:
+        rules = json.loads(rules_path.read_text(encoding='utf-8-sig')) if rules_path else None
+        result = prepare_document_upload(input_path.name, input_path.read_bytes(), rules, consistent_ids, mask_salary)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        for name, data in [(result['download_name'], result['content']), (result['mapping_name'], result['mapping_json']),
+                           (result['rules_name'], result['rules_json'])]:
+            path = output_dir / name
+            with path.open('xb') as stream:
+                os.chmod(path, 0o600); stream.write(data)
+    except Exception:
+        typer.echo('DOCUMENT_PREPARATION_FAILED：未完成本地文档脱敏；禁止回退读取原件。')
+        raise typer.Exit(code=1)
+    typer.echo(f'本地文档处理完成；模式 {result["mode"]}，{result["entity_count"]} 个匹配项。仅将匿名 TXT 交给 AI，匹配文件和词表仅留本机。')
+
+
 @app.command("_noop", hidden=True)
 def _noop() -> None:
     """Keep Typer in multi-command mode so `analyze` remains a subcommand."""
@@ -105,6 +131,8 @@ def anonymize(
         batch = artifacts
         if preserve_calculations:
             typer.echo(f"分析核验版：保留业务数值，{batch.formula_count} 个公式和原计算结果已保留，工作簿设为手动计算。")
+        if batch.external_value_count:
+            typer.echo(f"外部属性：{batch.external_value_count} 处已取保存结果，并按字段设置脱敏。")
         typer.echo(f"批量处理：成功 {batch.success_count}，失败 {batch.failure_count}")
         if batch.review_count:
             typer.echo(f"另有 {batch.review_count} 个人员项使用待核验临时编号，不用于跨项目合并；核验清单位于各文件输出目录。")
@@ -115,6 +143,8 @@ def anonymize(
             raise typer.Exit(code=1)
         return
 
+    if artifacts.external_value_count:
+        typer.echo(f"外部属性：{artifacts.external_value_count} 处已取保存结果，并按字段设置脱敏。")
     typer.echo(f"Anonymized data: {artifacts.anonymized_data_path}")
     typer.echo(f"Mapping JSON: {artifacts.mapping_json_path}")
     typer.echo(f"Mapping table: {artifacts.mapping_table_path}")

@@ -29,10 +29,10 @@ def test_anonymize_upload_returns_downloadable_files():
     assert result["stem"] == "hr_sample"
     # ZIP bundle contains the expected files
     zf = zipfile.ZipFile(BytesIO(result["zip_bundle"]))
-    assert set(zf.namelist()) == {"hr_sample_anonymized.xlsx", "mapping.local.json", "README.txt"}
+    assert set(zf.namelist()) == {result["download_name"], result["mapping_download_name"], "README.txt"}
     readme = zf.read("README.txt").decode("utf-8")
     assert "hr_sample" in readme
-    assert "mapping.local.json" in readme
+    assert result["mapping_download_name"] in readme
 
 
 def test_anonymize_batch_csv_outputs_xlsx_extension_and_workbook_bytes():
@@ -42,8 +42,9 @@ def test_anonymize_batch_csv_outputs_xlsx_extension_and_workbook_bytes():
 
     assert result["results"][0]["suffix"] == ".xlsx"
     zf = zipfile.ZipFile(BytesIO(result["consolidated_zip"]))
-    assert "hr_sample_anonymized.xlsx" in zf.namelist()
-    output = load_workbook(BytesIO(zf.read("hr_sample_anonymized.xlsx")))
+    name = result["results"][0]["download_name"]
+    assert name in zf.namelist()
+    output = load_workbook(BytesIO(zf.read(name)))
     assert output.active["A2"].value.startswith("PDA_")
 
 
@@ -65,8 +66,9 @@ def test_anonymize_batch_multiple_csv_handles_chinese_encodings_and_duplicate_na
     assert result["files_processed"] == 2
     assert result["total_rows"] == 2
     zf = zipfile.ZipFile(BytesIO(result["consolidated_zip"]))
-    assert "export_anonymized.xlsx" in zf.namelist()
-    assert "export_anonymized_2.xlsx" in zf.namelist()
+    names = [r["download_name"] for r in result["results"]]
+    assert len(set(names)) == 2 and all(name in zf.namelist() for name in names)
+    assert all(name.startswith("export_") and name.endswith("_anonymized.xlsx") for name in names)
     assert "张三" in result["final_mapping_json"]
     assert "李四" in result["final_mapping_json"]
 
@@ -78,11 +80,11 @@ def test_anonymize_batch_encrypted_zip_encrypts_consolidated_mapping():
     result = anonymize_batch([("hr_sample.csv", content)], encryption_key=key)
 
     zf = zipfile.ZipFile(BytesIO(result["consolidated_zip"]))
-    encrypted_mapping = zf.read("mapping.local.json")
+    encrypted_mapping = zf.read(result["mapping_download_name"])
     assert b"entries" not in encrypted_mapping
     decrypted = decrypt_mapping_json(encrypted_mapping, key)
     assert "张三" in decrypted
-    assert "mapping.local.json 已加密" in zf.read("README.txt").decode("utf-8")
+    assert result["mapping_download_name"] + " 已加密" in zf.read("README.txt").decode("utf-8")
 
 
 def test_anonymize_upload_csv_respects_job_title_option():

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from zipfile import BadZipFile
+from xml.etree.ElementTree import ParseError
 
 import streamlit as st
 
@@ -618,10 +620,14 @@ def main() -> None:
         st.markdown("<div style='padding-top:1.4rem'></div>", unsafe_allow_html=True)
         st.toggle("🌙", key="dark_mode")
 
-    anonymize_tab, aggregate_tab, restore_tab = st.tabs(["数据脱敏", "成本聚合", "报告反脱敏"])
+    anonymize_tab, document_tab, aggregate_tab, restore_tab = st.tabs(["数据脱敏", "Word/PDF 局部脱敏", "成本聚合", "报告反脱敏"])
 
     with anonymize_tab:
         render_anonymize()
+
+    with document_tab:
+        from privacy_data_agent.document_ui import render_document_privacy
+        render_document_privacy()
 
     with aggregate_tab:
         render_aggregate()
@@ -660,7 +666,7 @@ def render_anonymize() -> None:
         ("seed_file", None),
         ("identity_mode", "统一编号（跨月份、跨项目）"),
         ("allow_unverified_people", True),
-        ("preserve_calculations", False),
+        ("preserve_calculations", st.session_state.get("calculation_mode_preference", False)),
         ("header_mode", "自动检测"),
         ("custom_header_row", 1),
         ("anonymize_job_title", False),
@@ -760,8 +766,12 @@ def render_anonymize() -> None:
             batch = st.session_state.anonymize_batch_result
             if batch.get("preserve_calculations"):
                 st.caption(f"分析核验版：保留业务数值，{batch['formula_count']} 个公式和原计算结果已保留，工作簿设为手动计算。")
+            if batch.get("external_value_count"):
+                st.caption(f"已将 {batch['external_value_count']} 处外部属性转为保存结果，并按字段设置脱敏；这些值代表原文件保存时的数据。")
+            if batch.get("localized_external_formula_count"):
+                st.caption(f"已将 {batch['localized_external_formula_count']} 处外部查找改为本地脱敏缓存快照，可离线计算；快照代表原文件保存时的数据。")
             if batch.get("external_link_count"):
-                st.caption("外部引用结构已保留，外部缓存和真实文件路径已移除；来源内容请在原表核对。")
+                st.caption("仍有外部引用无法从保存缓存转为本地查找；其真实路径和外部缓存已移除，重算需要补齐来源文件。")
             failures = batch["failures"]
             if batch.get("review_count"):
                 st.warning(f"有 {batch['review_count']} 个人员项使用待核验临时编号（PDA_REVIEW_），请勿用于跨项目人员合并；各文件的核验清单已放入下载包。")
@@ -807,7 +817,7 @@ def render_anonymize() -> None:
                 st.download_button(
                     "⬇️ 下载全部（打包ZIP）",
                     data=batch["consolidated_zip"],
-                    file_name="批量脱敏数据包.zip",
+                    file_name=batch.get("zip_download_name", "批量脱敏数据包.zip"),
                     mime="application/zip",
                     use_container_width=True,
                     type="primary",
@@ -858,8 +868,12 @@ def render_anonymize() -> None:
             result = st.session_state.anonymize_result
             if result.get("preserve_calculations"):
                 st.caption(f"分析核验版：保留业务数值，{result['formula_count']} 个公式和原计算结果已保留，工作簿设为手动计算。")
+            if result.get("external_value_count"):
+                st.caption(f"已将 {result['external_value_count']} 处外部属性转为保存结果，并按字段设置脱敏；这些值代表原文件保存时的数据。")
+            if result.get("localized_external_formula_count"):
+                st.caption(f"已将 {result['localized_external_formula_count']} 处外部查找改为本地脱敏缓存快照，可离线计算；快照代表原文件保存时的数据。")
             if result.get("external_link_count"):
-                st.caption("外部引用结构已保留，外部缓存和真实文件路径已移除；来源内容请在原表核对。")
+                st.caption("仍有外部引用无法从保存缓存转为本地查找；其真实路径和外部缓存已移除，重算需要补齐来源文件。")
             if result.get("review_count"):
                 st.warning(f"有 {result['review_count']} 个人员项使用待核验临时编号（PDA_REVIEW_），请勿用于跨项目人员合并。")
                 st.download_button("下载待核验清单", data=result["review_csv"], file_name="identity_review.csv", mime="text/csv")
@@ -910,7 +924,7 @@ def render_anonymize() -> None:
             st.divider()
             st.markdown("### 下载结果")
 
-            zip_name = f"{result['stem']}_脱敏包.zip"
+            zip_name = result.get("zip_download_name", f"{result['stem']}_脱敏包.zip")
             col1, col2 = st.columns(2)
             with col1:
                 st.download_button(
@@ -940,7 +954,7 @@ def render_anonymize() -> None:
             st.markdown(
                 f"""
                 <p class="pda-download-caption">
-                    ZIP 包含脱敏 {format_name} + 匹配文件 + 使用说明，反脱敏时只需上传其中的 mapping.local.json。
+                    ZIP 包含脱敏 {format_name} + 同批次命名的匹配文件 + 使用说明，反脱敏时选择包中的匹配 JSON。
                 </p>
                 """,
                 unsafe_allow_html=True,
@@ -959,7 +973,7 @@ def render_anonymize() -> None:
                     st.download_button(
                         f"脱敏文件（{suffix}）",
                         data=result["anonymized_xlsx"],
-                        file_name=f"{result['stem']}_anonymized{suffix}",
+                        file_name=result.get("download_name", f"{result['stem']}_anonymized{suffix}"),
                         mime=mime_map.get(suffix, "application/octet-stream"),
                         use_container_width=True,
                         key="download_xlsx",
@@ -969,9 +983,9 @@ def render_anonymize() -> None:
                         data=(
                             result["encrypted_mapping_json"]
                             if result.get("encrypted_mapping_json") is not None
-                            else str(result["mapping_json"]).encode("utf-8")
+                            else str(result.get("export_mapping_json", result["mapping_json"])).encode("utf-8")
                         ),
-                        file_name="mapping.local.json",
+                        file_name=result.get("mapping_download_name", "mapping.local.json"),
                         mime="application/json",
                         use_container_width=True,
                         key="download_json",
@@ -980,7 +994,7 @@ def render_anonymize() -> None:
                     st.download_button(
                         "CSV 脱敏数据",
                         data=result["anonymized_csv"],
-                        file_name=f"{result['stem']}_anonymized.csv",
+                        file_name=f"{result.get('export_stem', result['stem'])}_anonymized.csv",
                         mime="text/csv",
                         use_container_width=True,
                         key="download_csv",
@@ -988,7 +1002,7 @@ def render_anonymize() -> None:
                 st.download_button(
                     "匹配表 CSV",
                     data=result["mapping_table_csv"],
-                    file_name="mapping_table.csv",
+                    file_name=f"{result.get('export_stem', result['stem'])}_mapping_table.csv",
                     mime="text/csv",
                     use_container_width=True,
                     key="download_mapping_csv",
@@ -1015,8 +1029,11 @@ def render_anonymize() -> None:
     else:
         st.caption("不读取或更新统一编号库；如导入历史映射，则仅沿用该文件中的编号。")
 
+    # Re-created widgets need an explicit value update, not only a saved key.
+    st.session_state.preserve_calculations = st.session_state.get("calculation_mode_preference", st.session_state.preserve_calculations)
     st.checkbox("核验模式（保留数值和原公式）", key="preserve_calculations",
-                help="用于提成、薪资和人效核验。保留金额、比例、系数等业务数值，保留 XLSX 原公式及原计算结果；姓名、工号、客户名称等仍脱敏。输出为手动计算的核验工作簿，身份条件可能被替换；重新计算请在原表核对身份后完成。")
+                on_change=lambda: st.session_state.update({"calculation_mode_preference": st.session_state.preserve_calculations}),
+                help="用于提成、薪资和人效核验。保留金额、比例、系数等业务数值，保留 XLSX 原公式及原计算结果；姓名、工号、工资卡号、客户名称等仍脱敏。外部人员属性取保存结果；内部精确 VLOOKUP 查找键同步处理。输出为手动计算的核验工作簿，身份条件可能被替换；重新计算请在原表核对身份后完成。")
     if st.session_state.preserve_calculations:
         st.caption("此模式保留薪资和提成金额。原表应先在 Excel 中完成计算并保存；输出用于分析核验。")
 
@@ -1037,6 +1054,9 @@ def render_anonymize() -> None:
             st.write(f"  • {f.name} ({f.size / 1024:.1f} KB)")
 
     if has_file:
+        if (not st.session_state.preserve_calculations and st.session_state.anonymize_salary
+                and any(Path(file.name).suffix.lower() == ".xlsx" for file in uploaded_files)):
+            st.warning("当前会隐藏薪资数值；金额运算可能产生 #VALUE!、#DIV/0! 或错误合计。需要继续计算原金额，请开启“核验模式（保留数值和原公式）”，该模式会保留真实金额。")
         st.markdown("### 第二步：处理前预览（可选）")
 
         # v1.12.0: D8 — Pre-anonymization preview stats
@@ -1053,13 +1073,20 @@ def render_anonymize() -> None:
                 suffix = Path(uploaded_file.name).suffix.lower()
                 if suffix not in (".csv", ".xlsx"):
                     return pd.DataFrame()
-                df = read_uploaded_table(uploaded_file.name, uploaded_file.getvalue()).head(5)
+                try:
+                    df = read_uploaded_table(uploaded_file.name, uploaded_file.getvalue()).head(5)
+                except (ValueError, OSError, BadZipFile, ParseError, KeyError, TypeError):
+                    st.warning("该文件预览不可用，将在开始处理后单独校验；其他文件仍可继续处理。")
+                    return pd.DataFrame()
                 col_info = []
                 for col in df.columns:
                     col_name = str(col) if not isinstance(col, int) else f"列{col+1}"
                     if is_pass_through_column(
                         col_name,
                         anonymize_job_title=st.session_state.anonymize_job_title,
+                        anonymize_department=st.session_state.anonymize_department,
+                        anonymize_salary=st.session_state.anonymize_salary and not st.session_state.preserve_calculations,
+                        keep_salary_groups=frozenset(st.session_state.keep_salary_group),
                     ):
                         entity = None
                         action = "保留"
@@ -1101,19 +1128,18 @@ def render_anonymize() -> None:
                 unsafe_allow_html=True,
             )
             seed_file = st.file_uploader(
-                "选择已有的 mapping.local.json 或 mapping_table.csv",
+                "选择已有的 *_mapping.local.json 或 *_mapping_table.csv（兼容旧名称）",
                 type=["json", "csv"],
                 accept_multiple_files=False,
                 key="seed_file_uploader",
                 label_visibility="collapsed",
             )
-            if seed_file is not None:
-                st.session_state.seed_file = seed_file
+            st.session_state.seed_file = seed_file
 
         # ── v1.10.0: 映射文件加密配置 ────────────────────────────────────────
         with st.expander("🔐 加密匹配文件（可选）", expanded=False):
             st.markdown(
-                "<p>如需对匹配文件进行加密，请开启此选项。加密后下载的 mapping.local.json 将包含加密后的敏感信息，且在反脱敏时需要输入相同密钥才能解密。</p>",
+                "<p>如需对匹配文件进行加密，请开启此选项。下载的匹配 JSON 按本次文件和批次命名；反脱敏时需要输入相同密钥才能解密。</p>",
                 unsafe_allow_html=True,
             )
             col_gen, col_key = st.columns([1, 2])
@@ -1468,7 +1494,7 @@ def render_restore() -> None:
 
     st.markdown("### 第二步：选择匹配文件")
     mapping_file = st.file_uploader(
-        "选择 mapping.local.json 或 mapping_table.csv",
+        "选择 *_mapping.local.json 或 *_mapping_table.csv（兼容旧名称）",
         type=["json", "csv"],
         accept_multiple_files=False,
         key="mapping_file_uploader",

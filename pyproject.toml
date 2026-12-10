@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "privacy-data-agent"
-version = "1.15.1"
+version = "1.15.8"
 description = "Local-first anonymization, model analysis, and restoration pipeline for sensitive HR and business data."
 requires-python = ">=3.11"
 dependencies = [
@@ -17,7 +17,9 @@ dependencies = [
   "streamlit>=1.35.0",
   "typer>=0.12.3",
   "pypdf>=5.0.0",
-  "PyMuPDF>=1.24.0"
+  "PyMuPDF>=1.24.0",
+  "rapidocr==3.10.0",
+  "onnxruntime==1.32.0"
 ]
 
 [project.optional-dependencies]
@@ -30,3 +32,6 @@ privacy-data-agent = "privacy_data_agent.cli:app"
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+
+[tool.setuptools.package-data]
+privacy_data_agent = ["ocr_models/*.onnx", "ocr_models/*.md", "ocr_models/LICENSE"]

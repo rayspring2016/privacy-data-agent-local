@@ -21,6 +21,7 @@ privacy-data-agent-local/src/privacy_data_agent/anonymizer.py
 privacy-data-agent-local/src/privacy_data_agent/cli.py
 privacy-data-agent-local/src/privacy_data_agent/detectors.py
 privacy-data-agent-local/src/privacy_data_agent/document_anonymizer.py
+privacy-data-agent-local/src/privacy_data_agent/external_snapshots.py
 privacy-data-agent-local/src/privacy_data_agent/identity_store.py
 privacy-data-agent-local/src/privacy_data_agent/llm_client.py
 privacy-data-agent-local/src/privacy_data_agent/local_pipeline.py
@@ -34,4 +35,3 @@ privacy-data-agent-local/src/privacy_data_agent/web_app.py
 privacy-data-agent-local/src/privacy_data_agent/web_helpers.py
 privacy-data-agent-local/src/privacy_data_agent/workbook_anonymizer.py
 privacy-data-agent-local/src/privacy_data_agent/workbook_identifiers.py
-privacy-data-agent-local/src/privacy_data_agent/external_snapshots.py

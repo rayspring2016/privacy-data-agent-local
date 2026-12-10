@@ -3,6 +3,7 @@ cd "$(dirname "$0")/.."
 
 echo "========================================"
 echo "Privacy Data Agent - Mac 安装"
+echo "扫描页和文档图片按需使用本地 RapidOCR；模型随程序提供，处理时不联网下载。"
 echo "========================================"
 echo
 
@@ -20,6 +21,16 @@ if [ ! -f ".venv/bin/python" ]; then
   python3 -m venv .venv
   if [ $? -ne 0 ]; then
     echo "创建 .venv 失败。"
+    read "unused?按回车退出..."
+    exit 1
+  fi
+fi
+
+if ! ".venv/bin/python" -m pip --version >/dev/null 2>&1; then
+  echo "正在补齐本地运行环境的 pip ..."
+  ".venv/bin/python" -m ensurepip --upgrade
+  if [ $? -ne 0 ]; then
+    echo "补齐 pip 失败。请检查本地 Python 安装。"
     read "unused?按回车退出..."
     exit 1
   fi
