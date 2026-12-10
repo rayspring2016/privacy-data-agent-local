@@ -372,11 +372,16 @@ def check_layout(state):
 def source_snapshot(source):
     parts = source.absolute().parts
     directory = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
+    denied_component = None
     try:
-        for part in parts[1:-1]:
-            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory);directory=next_fd
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            for part in parts[1:-1]:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                os.close(directory);directory=next_fd
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        except PermissionError:
+            denied_component = part if 'part' in locals() else source.name
+            raise
         with os.fdopen(fd,'rb') as stream:
             before=os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode) or before.st_nlink!=1:raise ValueError('UNSAFE_INPUT_FILE')
@@ -384,7 +389,9 @@ def source_snapshot(source):
             after=os.fstat(stream.fileno())
             if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):raise ValueError('INPUT_CHANGED')
             return content
-    except OSError:
+    except OSError as error:
+        if isinstance(error, PermissionError):
+            raise ValueError(f'INPUT_PATH_PERMISSION_DENIED: {denied_component}') from None
         raise ValueError('UNSAFE_INPUT_PATH') from None
     finally:os.close(directory)
 
