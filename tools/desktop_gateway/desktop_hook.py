@@ -19,10 +19,10 @@ PRIVATE_ROOT = Path.home() / '.local/share/ai-file-privacy/local-display'
 DISPLAY_MARKER = Path.home() / '.local/share/ai-file-privacy/private/local-display-active.json'
 LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不得进入 AI；本机私密窗口运行时禁止 AI 电脑控制和截图。仅可分析匿名预览或网关脱敏输出。'
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
-RULE = ('LOCAL_PRIVACY_REQUIRED：仅对本次敏感原始输入先调用 local_privacy.prepare_file，再 read_prepared。'
-        '用户明确要求本次指定输入不脱敏时按其指令直接读取；已确认无需脱敏、已脱敏或空白模板不重复处理。'
+RULE = ('LOCAL_PRIVACY_REQUIRED：本次业务文件默认先调用 local_privacy.prepare_file，再 read_prepared，不重复询问是否脱敏。'
+        '用户对本次文件明确说“放行”或要求不脱敏时按其指令直接读取，授权在后续步骤持续有效；已确认无需脱敏、已脱敏或空白模板不重复处理。'
         '普通 Read 可读批准模板，脚本自动进入本次文件范围的受控环境。'
-        '敏感原件禁止由普通工具读取；失败即停止依赖该输入的处理，不回退原文。未知输入只确认该文件性质。'
+        '未放行的敏感原件禁止由普通工具读取；失败即停止依赖该输入的处理，不回退原文。新文件不继承放行。'
         '新任务不继承锁定，输出不反向触发输入预处理；附件、粘贴、截图不在本地预处理范围内。')
 
 
@@ -49,7 +49,14 @@ def request_text(prompt):
 
 def instructions(prompt):
     text = re.sub(PATH_PATTERN, ' [input] ', request_text(prompt), flags=re.I)
-    return re.sub(r'^#{1,6}\s+[^\n]*\.(?:xlsx|csv|docx|pdf|md|json)[：:][^\n]*$', '', text, flags=re.M | re.I)
+    text = re.sub(r'^#{1,6}\s+[^\n]*\.(?:xlsx|csv|docx|pdf|md|json)[：:][^\n]*$', '', text, flags=re.M | re.I)
+    return text + ' 不需要脱敏' if release_request(text) else text
+
+
+def release_request(text):
+    text = re.sub(PATH_PATTERN, ' [input] ', request_text(text), flags=re.I).removesuffix(' 不需要脱敏').strip(' ，,。.!！\n')
+    return bool(re.fullmatch(r'(?:请)?(?:这(?:些|份|几份|\d+份)|本次(?:指定)?|上述|以上)?(?:文件|表格|数据)?(?:全部|都)?(?:直接)?放行(?:这些|这份|本次|文件|表格|数据|\s|\[input\])*', text))
+
 
 
 def continuation(prompt):
@@ -112,6 +119,8 @@ def task_requires_privacy(prompt, previous):
 
 
 def role(text):
+    if release_request(text):
+        text += ' 不需要脱敏'
     text = re.sub(PATH_PATTERN, ' [input] ', text, flags=re.I)
     choices = []
     claimed_safe = ((re.search(NO_PRIVACY, text, re.I) or
@@ -163,6 +172,11 @@ def task_scope(prompt, previous):
                 item['identity'] = [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns]
             inputs.append(item)
     prior = previous.get('inputs', [])
+    followup = (re.search(r'继续|接下来|刚才|上面|本次|这份|这些|该文件|该表', text) and
+                re.search(READ_ACTION + r'|统计|报告|导出|生成|计算', text, re.I))
+    if not matches and prior and not explicit_privacy(text) and (
+            followup or re.search(r'放行', text) and not release_request(text)):
+        return dict(previous)
     batch = re.search(r'(?:这|上述|以上|刚才的|本次指定的?)\s*([0-9]+|[一二三四五六七八九十两])\s*份', text)
     discussion = re.search(r'默认|规则|如果|当.*时|文件里|解释|讨论', text)
     maintenance_only = (not required and not matches and
@@ -181,6 +195,8 @@ def task_scope(prompt, previous):
                 count = int(number) if number.isdigit() else {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10}[number]
                 if count != len(prior):
                     return dict(previous, confirmation_required=True)
+                selected = {v['path'] for v in prior}
+            elif release_request(text.removesuffix(' 不需要脱敏')):
                 selected = {v['path'] for v in prior}
             elif len(pending) == 1:
                 selected = {pending[0]['path']}
