@@ -34,6 +34,8 @@ SENSITIVE = r'未脱敏|还没脱敏|敏感(?:原始)?数据|(?:员工|客户|�
 READ_ACTION = r'读取|读入|导入|打开|查看|分析|处理|清洗|转换|核验|\b(?:read|load|open|analy[sz]e|process)\b'
 PATH_PATTERN = r'/[^\n\r\"\'<>，,；;]*?\.(?:xlsx|xls|csv|tsv|docx|doc|pdf|pptx|txt|md|json|py|mjs|js|toml|yaml|yml|sh)(?![\w.])'
 
+BUSINESS_SUFFIXES = {'.xlsx', '.xls', '.csv', '.tsv', '.docx', '.doc', '.pdf', '.pptx', '.txt'}
+
 
 def request_text(prompt):
     def keep_path(match):
@@ -150,6 +152,8 @@ def task_scope(prompt, previous):
             kind = 'code'
         if kind == 'unknown' and Path(path).suffix == '.json' and re.search(r'维护|修改|配置|调试', text):
             kind = 'code'
+        if kind == 'unknown' and Path(path).suffix.lower() in BUSINESS_SUFFIXES:
+            kind = 'sensitive'
         if kind == 'output':
             outputs.append(path)
         else:
@@ -505,8 +509,8 @@ def _hook(event, state):
         value['turn_id'] = event.get('turn_id')
         value['revision'] = uuid4().hex
         save_state(marker, value)
-        context = RULE if value['required'] else ('员工、客户、薪酬等敏感业务文件默认先用 local_privacy.prepare_file 预脱敏，再 read_prepared。'
-                                         '用户明确说“不脱敏”“不要脱敏”或“不需要脱敏”时，仅对本次指定输入直接读取，不强制预处理或重复确认；这不表示已验证文件无敏感信息。'
+        context = RULE if value['required'] else ('员工、客户、薪酬等敏感业务文件默认先用 local_privacy.prepare_file 预脱敏，再 read_prepared，不重复询问是否脱敏。'
+                                         '用户对本次文件明确说“放行”“不脱敏”“不要脱敏”或“不需要脱敏”时，仅对本次指定输入直接读取，后续步骤沿用授权，不强制预处理或重复确认；新文件仍默认脱敏，这不表示已验证文件无敏感信息。'
                                          '程序代码、配置、公开资料和维护任务正常使用工具；仅根据已提供内容生成文件或撰写脱敏要求不触发输入脱敏。'
                                          '生成任务若需读取敏感原件，仍须先走网关；明确要求脱敏的数据任务失败即停止，不回退原件。')
         return {'hookSpecificOutput': {'hookEventName': kind, 'additionalContext': context+'\n'+LOCAL_RULE}}
@@ -518,6 +522,15 @@ def _hook(event, state):
                                           'permissionDecisionReason':LOCAL_RULE}}
         tool = event.get('tool_name', '')
         args = event.get('tool_input', {})
+        if kind == 'PreToolUse' and tool == 'Read':
+            requested = args.get('file_path', args.get('path', ''))
+            if isinstance(requested, str) and requested and Path(requested).suffix.lower() in BUSINESS_SUFFIXES:
+                path = os.path.abspath(requested)
+                known = {v['path'] for v in value.get('inputs', [])} | set(value.get('outputs', [])) | set(value.get('prepared', [])) | set(value.get('pending_outputs', {}))
+                if path not in known:
+                    value.setdefault('inputs', []).append({'path': path, 'role': 'sensitive', 'ready': False})
+                    value['required'] = True
+                    save_state(marker, value)
         guarded = value['required'] or value.get('failed') or any(v['role'] in {'unknown', 'safe', 'template'} for v in value.get('inputs', []))
         if tool in TOOLS:
             if kind == 'PreToolUse' and value.get('failed') and tool.endswith('read_prepared'):
