@@ -59,6 +59,14 @@ def release_request(text):
 
 
 
+def maintenance_request(text, matches):
+    return (not any(Path(m.group()).suffix.lower() in BUSINESS_SUFFIXES for m in matches) and
+            bool(re.search(r'修复|维护|调试|排查|诊断|恢复|彻底解决', text)) and
+            bool(re.search(r'程序|代码|网关|hook|配置|脱敏', text, re.I)) and
+            not re.search(r'(?:读取|分析|处理).{0,6}(?:员工|客户|原件|业务(?:数据|原始)|名单)', text))
+
+
+
 def continuation(prompt):
     return bool(re.fullmatch(r'\s*(继续|接着|重试|再试一次|下一步|还在运行吗|进度如何|进展如何)(吧|执行|处理)?[！!。.\s]*', prompt) or
                 re.match(r'\s*(继续|接着|重试)[，,：:\s].*(?:原件|这份|该文件|刚才的|上次的)', prompt))
@@ -74,6 +82,9 @@ def task_requires_privacy(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return bool(previous)
     text = instructions(prompt)
+    matches = list(re.finditer(PATH_PATTERN, request_text(prompt), re.I))
+    if maintenance_request(text, matches):
+        return False
     policy_review = (re.search(r'检查|调整|修改|修复|维护|评审|计划', text) and
                      re.search(r'hook|规则|执行入口', text, re.I) and
                      re.search(r'规则应|触发条件|模拟文件|测试场景|四种情形', text))
@@ -141,6 +152,8 @@ def task_scope(prompt, previous):
     inputs, outputs = [], []
     declarations = request_text(prompt)
     matches = list(re.finditer(PATH_PATTERN, declarations, re.I))
+    if maintenance_request(text, matches):
+        return {'version': 2, 'required': False, 'inputs': [], 'outputs': [], 'prepared': [], 'failed': False}
     if previous.get('inputs') and re.search(r'是否|要不要|需不需要|如果|假如', text):
         return dict(previous)
     for match in matches:
