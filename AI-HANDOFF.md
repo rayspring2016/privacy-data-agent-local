@@ -32,21 +32,22 @@ Streamlit startup is configured to avoid the onboarding email prompt and hide th
 - `mac/03-launch-web-ui-mac.command` and `windows/03-launch-web-ui-windows.bat` also pass `--browser.gatherUsageStats false --client.toolbarMode viewer`.
 - The release package contains the same config and launch script changes.
 
-## Release Notes For AI Agents
+## Release checks
 
-When changing anonymization behavior, update both:
-
-- Source files under `src/privacy_data_agent/`
-- Release copy under `release/privacy-data-agent-local/src/privacy_data_agent/`
-
-After source changes, run:
+Keep engine and gateway code in sync with the release mirror. Update
+`tools/release-files.txt` only after reviewing the individual paths.
+The desktop gateway requires the existing local sandbox runtime.
+From the repository root, run the following with the project interpreter.
 
 ```bash
 .venv/bin/python -m pytest
+.venv/bin/python tools/verify_release.py --build
+.venv/bin/python tools/verify_release.py
 ```
 
-Then rebuild the distributable from `release/`:
-
-```bash
-zip -r privacy-data-agent-local.zip privacy-data-agent-local
-```
+The build uses both version numbers and refuses to overwrite an existing ZIP.
+The verifier checks file contents, checksum, extraction and synthetic tests.
+For a native Excel release check use PDA_NATIVE_RECALC=1 with LibreOffice.
+The verifier expects a local sandbox vendor installation for the Hook tests.
+Deploy and roll back separately with tools/deploy_gateway.py after authorization.
+Never package local state, configuration, mappings, credentials or business data.

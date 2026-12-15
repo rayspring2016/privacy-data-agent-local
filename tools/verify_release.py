@@ -1,54 +1,140 @@
-"""Verify the shipped source, then run the suite against the extracted ZIP."""
-from __future__ import annotations
-
-import hashlib
+"""Build and verify the reviewed engine + desktop gateway distribution locally."""
+import argparse
+import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-import tomllib
-from zipfile import ZipFile
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+from release_layout import ROOT, PACKAGE, digest, inventory, runtime_manifest, versions
+
+
+def default_archive():
+    engine, gateway = versions()
+    return ROOT / "release" / f"{PACKAGE}-v{engine}-gateway-{gateway}.zip"
+
+
+def sidecars(archive):
+    return archive.with_suffix(".zip.sha256"), archive.with_suffix(".files.txt")
+
+
+def build(archive, files):
+    checksum, listing = sidecars(archive)
+    if os.path.lexists(archive):
+        raise FileExistsError("Version already exists; keep prior releases intact")
+    with tempfile.TemporaryDirectory(dir=archive.parent) as temp:
+        stage = Path(temp) / archive.name
+        with ZipFile(stage, "x") as z:
+            for name, path in sorted(files.items()):
+                info = ZipInfo(f"{PACKAGE}/{name}")
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | (0o755 if path.suffix in {".sh", ".command"} else 0o644)) << 16
+                z.writestr(info, path.read_bytes(), compress_type=ZIP_DEFLATED)
+        check, names = sidecars(stage)
+        check.write_text(f"{digest(stage)}  {archive.name}\n", encoding="utf-8")
+        names.write_text("".join(f"{PACKAGE}/{k}\n" for k in sorted(files)), encoding="utf-8")
+        verify(stage, files)
+        owned = []
+        try:
+            for q in (check, names, stage):
+                dest = archive.parent / q.name
+                # A clean Git checkout includes the reviewed sidecars, not the ZIP.
+                if dest != archive and os.path.lexists(dest):
+                    if dest.is_symlink() or not dest.is_file() or dest.read_bytes() != q.read_bytes():
+                        raise FileExistsError("Existing release metadata differs from this build")
+                    continue
+                os.link(q, dest)
+                owned.append(dest)
+        except BaseException:
+            for dest in owned:
+                dest.unlink(missing_ok=True)
+            raise
+
+
+def verify(archive, files):
+    checksum, listing = sidecars(archive)
+    expected = [f"{PACKAGE}/{name}" for name in sorted(files)]
+    if checksum.read_text().split() != [digest(archive), archive.name]:
+        raise ValueError("Archive checksum mismatch")
+    if listing.read_text(encoding="utf-8").splitlines() != expected:
+        raise ValueError("Distribution list mismatch")
+    with ZipFile(archive) as z:
+        if z.namelist() != expected:
+            raise ValueError("Unexpected, missing or duplicate ZIP members")
+        for info in z.infolist():
+            name = info.filename[len(PACKAGE) + 1:]
+            file = files[name]
+            if (not stat.S_ISREG(info.external_attr >> 16)
+                    or file.stat().st_size != info.file_size or z.read(info) != file.read_bytes()
+                    or (file.suffix in {".sh", ".command"} and not ((info.external_attr >> 16) & 0o100))):
+                raise ValueError(f"Mismatch or unsafe ZIP member: {name}")
+
+
+def test_archive(archive, files):
+    with tempfile.TemporaryDirectory(prefix="pda-release-") as temp:
+        home = Path(temp)
+        root = home / PACKAGE
+        with ZipFile(archive) as z:
+            z.extractall(home)
+        src = root / "src"
+        gateway = root / "tools/desktop_gateway"
+        engine, version = versions()
+        runtime = gateway / "runtime" / ("v" + engine)
+        runtime.mkdir(parents=True)
+        shutil.copytree(src, runtime / "src")
+        (runtime / "manifest.json").write_text(json.dumps(runtime_manifest(files)))
+        vendor = Path(os.environ.get("PDA_TEST_VENDOR", str(Path.home() / ".local/share/ai-file-privacy-app/vendor")))
+        if not vendor.is_dir():
+            raise FileNotFoundError("Missing local gateway sandbox vendor for integration tests")
+        shutil.copytree(vendor, gateway / "vendor", symlinks=True)
+        (gateway / "python-interpreter").write_text(sys.executable + "\n")
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "PDA_NATIVE_RECALC") if key in os.environ}
+        env.update(HOME=temp, TMPDIR=temp, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1",
+                   PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PDA_PYTHON=sys.executable, HOOK_PATH=str(gateway / "desktop_hook.py"))
+        def run(*args):
+            subprocess.run([sys.executable, "-B", *args], cwd=root, env=env, check=True)
+        run("-c", "import pathlib,sys,privacy_data_agent as p; "
+            "assert pathlib.Path(p.__file__).is_relative_to(pathlib.Path(sys.argv[1])) and p.__version__==sys.argv[2]",
+            str(src), engine)
+        run("-I", "-c", "import sys; sys.path.insert(0,sys.argv[1]); import desktop_privacy as d; "
+            "d.safe.verify_engine(); assert d.rpc({'id':1,'method':'initialize'})['result']['serverInfo']['version']==sys.argv[2]",
+            str(gateway), version)
+        pytest = ("-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short", "-c", str(root / "pyproject.toml"))
+        # Only the test harness and synthetic fixtures are external to the package.
+        # Resolve relative fixtures and UI paths inside this extracted tree.
+        tests = root / "tests"
+        tests.mkdir()
+        for test in (ROOT / "tests").glob("*.py"):
+            shutil.copyfile(test, tests / test.name)
+        (tests / "fixtures").mkdir()
+        for fixture in ("golden_sample.xlsx", "hr_sample.csv"):
+            shutil.copyfile(ROOT / "tests/fixtures" / fixture, tests / "fixtures" / fixture)
+        for helper in ("release_layout.py", "verify_release.py", "deploy_gateway.py", "release-files.txt"):
+            shutil.copyfile(ROOT / "tools" / helper, root / "tools" / helper)
+        run(*pytest, str(tests))
+        run(*pytest, str(gateway))
 
 
 def main():
-    root = Path(__file__).resolve().parents[1]
-    version = tomllib.loads((root / 'pyproject.toml').read_text())['project']['version']
-    archive = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / 'release' / f'privacy-data-agent-local-v{version}.zip'
-    prefix = 'privacy-data-agent-local/'
-    forbidden = {'.venv', 'venv', '.claude', 'node_modules', '__pycache__', 'runs', 'pda_inbox', 'pda_outbox'}
-    with ZipFile(archive) as source:
-        assert source.testzip() is None, 'ZIP integrity check failed'
-        assert len(source.namelist()) == len(set(source.namelist())), 'Duplicate ZIP entries'
-        for name in source.namelist():
-            path = Path(name)
-            assert name.startswith(prefix) and '..' not in path.parts, f'Unexpected ZIP path: {name}'
-            if path.name == '.gitkeep' or name.endswith('/'):
-                continue
-            assert not (set(path.parts) & forbidden), f'Runtime/private file in ZIP: {name}'
-            assert not path.name.startswith('.env') and path.suffix not in {'.pyc', '.pyo'}, name
-        config = tomllib.loads(source.read(prefix + 'pyproject.toml').decode())
-        assert config['project']['version'] == version, 'Package version differs'
-        assert source.read(prefix + '.streamlit/config.toml') == (root / 'release/privacy-data-agent-local/.streamlit/config.toml').read_bytes(), 'Missing/stale local server config'
-        local = {path.relative_to(root / 'src').as_posix(): path for path in (root / 'src/privacy_data_agent').rglob('*.py')}
-        packaged = {name.removeprefix(prefix + 'src/') for name in source.namelist()
-                    if name.startswith(prefix + 'src/') and name.endswith('.py')}
-        assert packaged == set(local), 'Packaged source file set differs'
-        for name, path in local.items():
-            assert source.read(prefix + 'src/' + name) == path.read_bytes(), f'Stale packaged source: {name}'
-        checksum = archive.with_suffix(archive.suffix + '.sha256')
-        if checksum.exists():
-            assert checksum.read_text().split()[0] == hashlib.sha256(archive.read_bytes()).hexdigest(), 'Checksum mismatch'
-        with tempfile.TemporaryDirectory(prefix='pda-release-verification-') as temporary:
-            source.extractall(temporary)
-            package = Path(temporary) / prefix / 'src'
-            environment = {**os.environ, 'PYTHONPATH': str(package)}
-            probe = 'import pathlib,sys,privacy_data_agent as p; assert pathlib.Path(p.__file__).is_relative_to(pathlib.Path(sys.argv[1])); assert p.__version__==sys.argv[2]; print("Verified package version:",p.__version__)'
-            subprocess.run([sys.executable, '-c', probe, str(package), version], cwd=temporary, env=environment, check=True)
-            subprocess.run([sys.executable, '-m', 'pytest', str(root / 'tests'), '-c', str(root / 'pyproject.toml'),
-                            '-o', f'pythonpath={package}', '-q'], cwd=root, env=environment, check=True)
-    print(f'PASS: {archive.name} matches source and passes packaged-code tests')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", action="store_true", help="Create a new release and verify its content")
+    parser.add_argument("archive", nargs="?", type=Path)
+    args = parser.parse_args()
+    if args.build and args.archive:
+        parser.error("Build names are derived from the engine and gateway versions")
+    files = inventory()
+    archive = args.archive.resolve() if args.archive else default_archive()
+    if args.build:
+        build(archive, files)
+    verify(archive, files)
+    if not args.build:
+        test_archive(archive, files)
+    print("PASS:", archive.name, "content verified" if args.build else "verified with engine and gateway tests")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

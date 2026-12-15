@@ -110,7 +110,7 @@ def test_scoped_export_writes_csv_xlsx_and_text_but_cannot_access_originals(scop
     gate.save_state(marker, value)
     stage = root / 'program'; stage.mkdir()
     shutil.copy2(os.environ['HOOK_PATH'], stage / 'desktop_hook.py')
-    installed = Path('/Users/caochunlei/.local/share/ai-file-privacy-app')
+    installed = Path(os.environ['HOOK_PATH']).resolve().parent
     (stage / 'safe_files.py').symlink_to(installed / 'safe_files.py')
     prepared = value['prepared'][0]
     code = f'''from pathlib import Path

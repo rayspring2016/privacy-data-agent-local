@@ -21,7 +21,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from privacy_data_agent.workbook_identifiers import linked_identifier_cells
 from privacy_data_agent.external_snapshots import freeze_external_attributes, localize_external_lookups
 from privacy_data_agent.workbook_metadata import replace_workbook_metadata
-from privacy_data_agent.workbook_names import is_local_sheet_reference, rename_formula, rename_reference, rename_xlsx_sheets
+from privacy_data_agent.workbook_names import (
+    capture_sheet_selectors, is_local_sheet_reference, remap_sheet_selectors,
+    rename_formula, rename_reference, rename_xlsx_sheets,
+)
 from privacy_data_agent.anonymizer import AnonymizerState
 from privacy_data_agent.detectors import (
     EMPLOYEE_EMAIL_HEADERS,
@@ -303,6 +306,7 @@ def anonymize_xlsx_bytes(
     for sheet in workbook:
         for address, formula in original_formulas[sheet.title].items():
             sheet[address] = formula
+    sheet_selectors = capture_sheet_selectors(workbook, original_formulas)
     external_link_count = len(workbook._external_links)
     for index, link in enumerate(workbook._external_links, 1):
         link.externalBook.sheetDataSet = None
@@ -726,6 +730,8 @@ def anonymize_xlsx_bytes(
                         literal = identities_pattern.sub(lambda match: identity_token(match.group(0), location)
                                                          if match.group(0) in bindings else match.group(0), literal)
                     token.value = '"' + literal.replace('"', '""') + '"'
+                if worksheet_names and sheet_selectors:
+                    remap_sheet_selectors(formula, sheet, address, sheet_selectors, worksheet_names)
                 original_formulas[sheet.title][address] = formula.render()
                 if not preserve_calculations:
                     sheet[address] = formula.render()

@@ -9,6 +9,7 @@ from datetime import datetime
 import fcntl
 import hashlib
 import io
+import importlib
 import json
 import os
 from pathlib import Path
@@ -18,17 +19,22 @@ import stat
 import subprocess
 import sys
 import tempfile
+import unicodedata
+import zipfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
-ENGINE = ROOT / 'runtime' / 'v1.15.8'
+ENGINE = ROOT / 'runtime' / 'v1.15.9'
 sys.path.insert(0, str(ENGINE / 'src'))
 from privacy_data_agent.anonymizer import anonymize_dataframe
 from privacy_data_agent.detectors import detect_column_entity_type, detect_optional_column_entity_type
-from privacy_data_agent.identity_store import UnifiedIdentityStore
+from privacy_data_agent import identity_store
+# The long-lived broker already reloads this module after reviewed updates.
+UnifiedIdentityStore = importlib.reload(identity_store).UnifiedIdentityStore
 from privacy_data_agent.models import MappingFile
+from privacy_data_agent.person_identity import is_identity_placeholder
 
-VERSION = '1.15.8'
+VERSION = '1.15.9'
 DEFAULT_STATE = Path.home() / '.local' / 'share' / 'ai-file-privacy'
 PYTHON = sys.executable
 NODE = shutil.which('node') or '/opt/homebrew/bin/node'
@@ -77,6 +83,11 @@ BUSINESS_CONTEXT_LABELS = {
     '交接安排', '承接安排', '转岗原因', '转岗安排', '审批状态', '沟通状态',
     '优化理由', '优化依据', '评估意见', '调整建议', '优化建议', '说明', '备注',
     '是否优化', '人员状态', '优化时间', '调整时间', '预计离职时间', '拟离职时间',
+}
+
+FEEDBACK_HEADERS = {
+    '18、请写出一个他/她最值得保留的具体行为。',
+    '19、请写出一个最值得改进的具体行为，并尽量描述发生场景。',
 }
 
 
@@ -200,6 +211,182 @@ def validate_policy(policy):
     return result
 
 
+def _column_label(value):
+    # Match headers regardless of width, case and stray whitespace (incl. in-word breaks).
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(value))).casefold()
+
+
+def _column_letter(number):
+    letters = ''
+    while number:
+        number, rest = divmod(number - 1, 26)
+        letters = chr(65 + rest) + letters
+    return letters
+
+
+def _column_selector(item):
+    """Canonical (sheet, by, value) for one user selector; anything unclear is rejected."""
+    if type(item) is str:
+        item = {'header': item}
+    if type(item) is not dict or not item or set(item) - {'sheet', 'header', 'letter', 'index'}:
+        raise ValueError('INVALID_COLUMN_RULES')
+    chosen = [key for key in ('header', 'letter', 'index') if key in item]
+    sheet = item.get('sheet')
+    if len(chosen) != 1 or (sheet is not None and (type(sheet) is not str or not sheet.strip())):
+        raise ValueError('INVALID_COLUMN_RULES')
+    by, value = chosen[0], item[chosen[0]]
+    if by == 'header':
+        if type(value) is not str or not _column_label(value):
+            raise ValueError('INVALID_COLUMN_RULES')
+        value = _column_label(value)
+    elif by == 'letter':
+        if type(value) is not str or not re.fullmatch(r'[A-Za-z]{1,3}', value):
+            raise ValueError('INVALID_COLUMN_RULES')
+        value = value.upper()
+    elif type(value) is not int or value < 1:
+        raise ValueError('INVALID_COLUMN_RULES')
+    return (sheet.strip() if sheet else None, by, value)
+
+
+def validate_column_rules(rules):
+    """Return None (no column rules) or the user-facing rules plus parsed selectors."""
+    if rules is None:
+        return None
+    if type(rules) is not dict or set(rules) - {'mask', 'keep', 'identity', 'others'}:
+        raise ValueError('INVALID_COLUMN_RULES')
+    others = rules.get('others', 'auto')
+    if type(others) is not str or others not in {'auto', 'keep', 'mask'}:
+        raise ValueError('INVALID_COLUMN_RULES')
+    echo, parsed, id_authority = {'others': others}, {}, set()
+    feedback_selectors = set()
+    for action in ('mask', 'keep', 'identity'):
+        items = rules.get(action, [])
+        if type(items) is not list or len(items) > 200:
+            raise ValueError('INVALID_COLUMN_RULES')
+        echo[action] = items
+        parsed[action] = []
+        for item in items:
+            sanitize = item.get('sanitize') if type(item) is dict else None
+            authority = item.get('authority') if type(item) is dict else None
+            if sanitize is not None:
+                if action != 'keep' or sanitize != 'questionnaire_feedback' or authority is not None:
+                    raise ValueError('INVALID_COLUMN_RULES')
+                selector = _column_selector({key: value for key, value in item.items() if key != 'sanitize'})
+                if selector[1] != 'header' or selector[2] not in {_column_label(header) for header in FEEDBACK_HEADERS}:
+                    raise ValueError('INVALID_COLUMN_RULES')
+                feedback_selectors.add(selector)
+            elif authority is not None:
+                if action != 'identity' or authority != 'employee_id':
+                    raise ValueError('INVALID_COLUMN_RULES')
+                selector = _column_selector({key: value for key, value in item.items() if key != 'authority'})
+                id_authority.add(selector)
+            else:
+                selector = _column_selector(item)
+            parsed[action].append(selector)
+    if not any(parsed.values()):
+        raise ValueError('INVALID_COLUMN_RULES')
+    return {'echo': echo, 'parsed': parsed, 'id_authority': id_authority, 'feedback_selectors': feedback_selectors}
+
+
+IDENTITY_SEPARATORS = r'\s()（）\[\]【】/\\,，、;；:：|+＋\-_—–'
+IDENTITY_ID = re.compile(r'(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{1,20}')
+IDENTITY_NAME = re.compile(r'[\u4e00-\u9fff]+(?:·[\u4e00-\u9fff]+)*\d*|[A-Za-z]{2,30}')
+
+
+def parse_identity_cell(text):
+    """Split a "姓名 + 工号" cell into groups of one name and one employee id.
+
+    Returns None for blanks/placeholders (left as is), otherwise a list of groups
+    ({'name': span, 'id': span}); a single name-only or id-only cell is one group with one key. Several people
+    in one cell are accepted only when every group is a complete name+id pair in the same order. Any other
+    shape raises ValueError: an identity is never guessed from an ambiguous cell."""
+    if not text.strip() or is_identity_placeholder(text.strip()):
+        return None
+    english = re.fullmatch(r'\s*([A-Za-z]+(?: [A-Za-z]+)+)(?:\s*[（(]\s*([A-Za-z0-9]{1,20})\s*[）)])?\s*', text)
+    if english and len(english[1]) <= 80:
+        group = {'name': (*english.span(1), english[1])}
+        if english[2]:
+            if not IDENTITY_ID.fullmatch(english[2]):
+                raise ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+            group['id'] = (*english.span(2), english[2])
+        return [group]
+    joined = re.fullmatch(r'\s*([0-9]{1,20})([\u4e00-\u9fff]+(?:·[\u4e00-\u9fff]+)*\d*)\s*', text)
+    if joined and 2 <= len(joined[2]) <= 12:
+        return [{'id': (*joined.span(1), joined[1]), 'name': (*joined.span(2), joined[2])}]
+    parts = []
+    for part in re.finditer(r'[^' + IDENTITY_SEPARATORS + r']+', text):
+        value = part.group()
+        decimal_id = re.fullmatch(r'([0-9]{1,20})(\.0+)', value)
+        if decimal_id:
+            parts.append(('id', (part.start(), part.start() + len(decimal_id[1]), decimal_id[1])))
+            continue
+        if IDENTITY_ID.fullmatch(value):
+            kind = 'id'
+        elif IDENTITY_NAME.fullmatch(value) and 2 <= len(value) <= 12:
+            kind = 'name'
+        else:
+            raise ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+        parts.append((kind, (part.start(), part.end(), value)))
+    if not parts:
+        raise ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+    if len(parts) == 1:
+        return [{parts[0][0]: parts[0][1]}]
+    first, second = parts[0][0], 'id' if parts[0][0] == 'name' else 'name'
+    if len(parts) % 2 or any(kind != (first if i % 2 == 0 else second) for i, (kind, _) in enumerate(parts)):
+        raise ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+    return [{first: parts[i][1], second: parts[i + 1][1]} for i in range(0, len(parts), 2)]
+
+
+def rebuild_identity_cell(text, groups, name_tokens, id_tokens):
+    """name_tokens/id_tokens are per group, in order."""
+    if groups is None:
+        return text
+    spans = []
+    for group, name_token, id_token in zip(groups, name_tokens, id_tokens):
+        spans += [(group[k][0], group[k][1], token) for k, token in (('name', name_token), ('id', id_token)) if k in group]
+    for start, end, token in sorted(spans, reverse=True):
+        text = text[:start] + token + text[end:]
+    return text
+
+
+def identity_value_ok(value):
+    """After tokens are removed only separators may remain: no name or id text can survive."""
+    remainder = re.sub(TOKEN.pattern + r'\.0+(?!\d)', '', value)
+    return (re.fullmatch(r'[' + IDENTITY_SEPARATORS + r'·]*', TOKEN.sub('', remainder)) is not None
+            or is_identity_placeholder(value.strip()))
+
+
+def resolve_columns(rules, headers, positions, sheet, matched):
+    """Map column index -> 'mask'/'keep' for one table; never pick a column silently."""
+    chosen = {}
+    labels = [_column_label(header) for header in headers]
+    for action in ('mask', 'keep', 'identity'):
+        for selector in rules['parsed'][action]:
+            wanted_sheet, by, value = selector
+            if wanted_sheet is not None and wanted_sheet != sheet:
+                continue
+            if by == 'header':
+                hits = [i for i, label in enumerate(labels) if label == value]
+            elif by == 'letter':
+                hits = [i for i, number in enumerate(positions) if _column_letter(number) == value]
+            else:
+                hits = [i for i, number in enumerate(positions) if number == value]
+            if len(hits) > 1:
+                raise ValueError('COLUMN_AMBIGUOUS')
+            if not hits:
+                continue
+            matched.add(selector)
+            if hits[0] in chosen:
+                raise ValueError('INVALID_COLUMN_RULES')
+            if selector in rules.get('feedback_selectors', set()):
+                chosen[hits[0]] = 'questionnaire_feedback'
+            elif action == 'identity' and selector in rules.get('id_authority', set()):
+                chosen[hits[0]] = 'identity_by_id'
+            else:
+                chosen[hits[0]] = action
+    return chosen
+
+
 def local_display_settings(source):
     if not FILE_POLICY_PATH.exists():
         return None
@@ -215,6 +402,40 @@ def local_display_settings(source):
             selected['department'] != 'local_only' or not Path(selected['dashboard_dir']).is_absolute()):
         raise ValueError('INVALID_POLICY')
     return selected
+
+
+def identities_by_employee_id(texts, cells, mapping):
+    """Explicit id authority: return anonymous employee ids without registering possibly mistyped names."""
+    from privacy_data_agent.anonymizer import AnonymizerState
+    from privacy_data_agent.models import EntityType
+    current, historical = {}, {}
+    for groups in cells:
+        for group in groups or []:
+            if 'id' in group and 'name' in group:
+                current.setdefault(group['name'][2], set()).add(group['id'][2])
+    for person in mapping.people:
+        if person.employee_id:
+            for name, _ in person.aliases:
+                historical.setdefault(name, set()).add(person.employee_id)
+    state, rebuilt = AnonymizerState(seed_mapping=mapping), []
+    for text, groups in zip(texts, cells):
+        if groups is None:
+            rebuilt.append(text)
+            continue
+        if len(groups) != 1:
+            raise ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+        group = groups[0]
+        employee_id = group.get('id', (0, 0, ''))[2]
+        name = group.get('name', (0, 0, ''))[2]
+        if not employee_id:
+            candidates = current.get(name, historical.get(name, set()))
+            if len(candidates) == 1:
+                employee_id = next(iter(candidates))
+        if employee_id:
+            rebuilt.append(state.token_for(EntityType.EMPLOYEE_ID, employee_id))
+        else:
+            rebuilt.append(state.token_for(EntityType.EMPLOYEE, name, identity_key='unverified:' + uuid4().hex))
+    return rebuilt, state.to_mapping_file()
 
 
 def department_name(value, originals):
@@ -261,7 +482,7 @@ def payroll_value(value, kind):
     return HIDDEN
 
 
-def audit_columns(columns, headers, policy):
+def audit_columns(columns, headers, policy, column_rules=None):
     if columns is None:
         return [{'field': field, 'kind': field.split('_', 2)[2], 'label': None} for field in headers]
     if type(columns) is not list or len(columns) != len(headers):
@@ -270,11 +491,23 @@ def audit_columns(columns, headers, policy):
         kind = field.split('_', 2)[2]
         if kind == 'department_label':
             raise ValueError('PREPARED_VALUE_INVALID')
+        if kind in {'kept', 'identity'} and column_rules is None:
+            raise ValueError('PREPARED_VALUE_INVALID')
         if (type(column) is not dict or set(column) != {'field', 'kind', 'label'} or
                 column['field'] != field or column['kind'] != kind):
             raise ValueError('INVALID_HEADERS')
         label = column['label']
+        if kind == 'questionnaire_feedback':
+            approved = validate_column_rules(column_rules) if column_rules is not None else None
+            if (type(label) is not str or label not in FEEDBACK_HEADERS or not approved
+                    or _column_label(label) not in {selector[2] for selector in approved['feedback_selectors']}):
+                raise ValueError('INVALID_HEADERS')
+            continue
         if label is None:
+            continue
+        if kind == 'kept':
+            if type(label) is not str or not label or len(label) > 100:
+                raise ValueError('INVALID_HEADERS')
             continue
         salary_label = (policy['salary_labels'] == 'keep' and kind in {'salary', 'salary_number'} and
                         type(label) is str and financial_label(label) == label)
@@ -304,13 +537,20 @@ def publication_record(record):
     # Previously published artifacts used a digest string and the strict default.
     if isinstance(record, str):
         return record, validate_policy({})
-    if type(record) is not dict or set(record) not in ({'sha256', 'policy'}, {'sha256', 'policy', 'columns'}, {'sha256', 'policy', 'columns', 'document_rules', 'document_mode'}):
+    if type(record) is not dict or set(record) not in ({'sha256', 'policy'}, {'sha256', 'policy', 'columns'}, {'sha256', 'policy', 'columns', 'column_rules'}, {'sha256', 'policy', 'columns', 'document_rules', 'document_mode'}):
         raise ValueError('ARTIFACT_CHANGED')
     if 'document_rules' in record:
         from privacy_data_agent.document_preparation import validate_document_rules
         if validate_document_rules(record['document_rules'])['mode'] != record['document_mode']:
             raise ValueError('ARTIFACT_CHANGED')
     return record['sha256'], validate_policy(record['policy'])
+
+
+def record_column_rules(record):
+    """User-facing column rules bound to a published artifact (None when absent)."""
+    if not isinstance(record, dict) or 'column_rules' not in record:
+        return None
+    return validate_column_rules(record['column_rules'])['echo']
 
 
 def verify_engine():
@@ -325,8 +565,10 @@ def verify_engine():
         raise ValueError('WRONG_ENGINE_LOADED')
 
 
-def audit_prepared(rows, kinds, policy=None, document_rules=None):
+def audit_prepared(rows, kinds, policy=None, document_rules=None, column_rules=None):
     policy = validate_policy({'salary': 'mask'} if policy is None else policy)
+    if {'kept', 'identity'} & set(kinds) and column_rules is None:
+        raise ValueError('PREPARED_VALUE_INVALID')
     if 'salary_number' in kinds and policy['salary'] != 'keep':
         raise ValueError('PREPARED_VALUE_INVALID')
     if any(kind in PERIOD_LABELS for kind in kinds) and policy['payroll_period'] != 'keep':
@@ -337,15 +579,21 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None):
         raise ValueError('PREPARED_VALUE_INVALID')
     if 'business_context' in kinds and policy['business_context'] != 'keep':
         raise ValueError('PREPARED_VALUE_INVALID')
+    if 'questionnaire_feedback' in kinds and (column_rules is None or not validate_column_rules(column_rules)['feedback_selectors']):
+        raise ValueError('PREPARED_VALUE_INVALID')
     for row in rows:
         for value, kind in zip(row, kinds):
-            if value in {'', HIDDEN} or TOKEN.fullmatch(value):
+            if value in {'', HIDDEN} or TOKEN.fullmatch(value) or kind == 'kept':
                 continue
+            if kind == 'identity':
+                if identity_value_ok(value):
+                    continue
+                raise ValueError('PREPARED_VALUE_INVALID')
             if kind == 'document_text':
                 from privacy_data_agent.document_preparation import audit_document_text
                 audit_document_text(value, document_rules, policy['salary'] != 'keep')
                 continue
-            if kind == 'business_context':
+            if kind in {'business_context', 'questionnaire_feedback'}:
                 audit_business_context(value, policy['salary'] != 'keep')
                 continue
             if kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value):
@@ -396,9 +644,34 @@ def source_snapshot(source):
     finally:os.close(directory)
 
 
-def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
+def coverage_warnings(snapshot, suffix):
+    """Content this pipeline does not process, so a prepared result is never read as 'whole file safe'."""
+    if suffix not in {'.xlsx', '.docx'}:
+        return []
+    try:
+        with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
+            names = archive.namelist()
+            workbook = archive.read('xl/workbook.xml').decode('utf-8', 'replace') if suffix == '.xlsx' and 'xl/workbook.xml' in names else ''
+    except zipfile.BadZipFile:
+        return []
+    prefix = 'xl/' if suffix == '.xlsx' else 'word/'
+    label = suffix[1:].upper()
+    found = []
+    hidden = len(re.findall(r'<sheet\b[^>]*\bstate="(?:hidden|veryHidden)"', workbook))
+    if hidden:
+        found.append({'code': 'XLSX_HIDDEN_SHEETS_SKIPPED', 'count': hidden})
+    for folder, code in ((('media/', f'{label}_IMAGES_NOT_PROCESSED')), (('charts/', f'{label}_CHARTS_NOT_PROCESSED')),
+                         (('diagrams/', f'{label}_SMARTART_NOT_PROCESSED'))):
+        count = sum(1 for n in names if n.startswith(prefix + folder) and not n.endswith('/'))
+        if count:
+            found.append({'code': code, 'count': count})
+    return found
+
+
+def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, column_rules=None):
     import pandas as pd
     policy = validate_policy({'salary': 'mask'} if policy is None else policy)
+    rules = validate_column_rules(column_rules)
     source = Path(source).expanduser()
     display_settings = local_display_settings(source)
     if source.is_symlink() or source.suffix.lower() not in {'.csv', '.xlsx', '.docx', '.pdf'} or not source.is_file():
@@ -411,37 +684,56 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
     snapshot=source_snapshot(source)
     verify_engine()
     if source.suffix.lower() in {'.docx', '.pdf'}:
-        from document_gateway import prepare_document
-        return prepare_document(source, snapshot, state, policy, document_rules_path)
+        if rules is not None:
+            raise ValueError('INVALID_COLUMN_RULES')
+        import document_gateway
+        result = importlib.reload(document_gateway).prepare_document(source, snapshot, state, policy, document_rules_path)
+        warnings = coverage_warnings(snapshot, source.suffix.lower())
+        if result.get('document_mode') == 'custom':
+            warnings.append({'code': 'DOCUMENT_CUSTOM_TERMS_ONLY', 'count': 1})   # no automatic detection ran
+        return {**result, 'warnings': warnings}
     if document_rules_path is not None:
         policy = table_context_policy(document_rules_path, policy)
-    tables = []
+    tables, table_info = [], []
     if source.suffix.lower() == '.csv':
-        tables.append(pd.read_csv(io.BytesIO(snapshot), dtype=str, keep_default_na=False))
+        # pandas silently renames duplicate headers ("项目" -> "项目.1"); check the raw header row.
+        raw_headers = next(csv.reader(io.StringIO(snapshot.decode('utf-8-sig'), newline='')), [])
+        named = [h.strip() for h in raw_headers if h.strip()]
+        if len(set(named)) != len(named):
+            raise ValueError('DUPLICATE_INPUT_HEADERS')
+        frame = pd.read_csv(io.BytesIO(snapshot), dtype=str, keep_default_na=False)
+        tables.append(frame)
+        table_info.append({'sheet': None, 'columns': list(range(1, len(frame.columns) + 1))})
     else:
         from openpyxl import load_workbook
         workbook = load_workbook(io.BytesIO(snapshot), read_only=True, data_only=True, keep_links=False)
         try:
-            import importlib
             import excel_headers
             workbook_tables = importlib.reload(excel_headers).workbook_tables
             def known_header(header):
                 return (detect_column_entity_type(header) or detect_optional_column_entity_type(header)
                         or financial_label(header) or payroll_kind(header) or business_number_label(header)
                         or policy['business_context'] == 'keep' and business_context_label(header))
-            for headers, values in workbook_tables(workbook, known_header):
+            for headers, values, info in workbook_tables(workbook, known_header):
                 tables.append(pd.DataFrame(values, columns=headers).fillna('').astype(str))
+                table_info.append(info)
         finally:
             workbook.close()
     private = state / 'private'
     private.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(private, 0o700)
-    staged = []
+    staged, review_tokens = [], set()
+    matched = set()
     with UnifiedIdentityStore() as identities:
         combined = identities.mapping
-        for table in tables:
+        for table, info in zip(tables, table_info):
             if table.columns.duplicated().any():
                 raise ValueError('DUPLICATE_INPUT_HEADERS')
+            overrides = (resolve_columns(rules, list(table.columns), info['columns'], info['sheet'], matched)
+                         if rules else {})
+            unresolved, unparseable, virtual = [], set(), {}
+            identity_error_locations = []
+            identity_error_count = 0
             aliases = set()
             for header in table.columns:
                 entity = detect_column_entity_type(str(header))
@@ -460,7 +752,51 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
                     period = 'payroll_period'
                 kind = detect_column_entity_type(str(header)) or detect_optional_column_entity_type(str(header))
                 context_label = business_context_label(header)
-                if context_label and policy['business_context'] == 'keep' and not confirmed_label:
+                sensitive = bool(kind or confirmed_label)
+                mode = overrides.get(column_index) or (rules['echo']['others'] if rules else 'auto')
+                if mode == 'keep' and column_index not in overrides and sensitive:
+                    # Never keep an auto-detected sensitive column by default: the user must decide.
+                    unresolved.append(_column_letter(info['columns'][column_index]))
+                    kinds.append('hidden')
+                    labels.append(None)
+                    table[header] = HIDDEN
+                elif mode in {'identity', 'identity_by_id'}:
+                    texts = table[header].astype(str).tolist()
+                    cells = []
+                    for row_number, text in enumerate(texts):
+                        try:
+                            cells.append(parse_identity_cell(text))
+                        except ValueError:
+                            cells.append(None)
+                            unparseable.add(_column_letter(info['columns'][column_index]))
+                            identity_error_count += 1
+                            if len(identity_error_locations) < 100:
+                                identity_error_locations.append({
+                                    'column': _column_letter(info['columns'][column_index]),
+                                    'data_row': row_number + 1,
+                                })
+                    virtual[column_index] = (texts, cells, mode == 'identity_by_id')
+                    kinds.append('identity')
+                    labels.append(None)
+                    table[header] = HIDDEN
+                elif mode == 'questionnaire_feedback':
+                    kinds.append('questionnaire_feedback')
+                    labels.append(str(header).strip())
+                    preserved[column_index] = table[header].astype(str).tolist()
+                    table[header] = HIDDEN
+                elif mode == 'keep':
+                    kinds.append('kept')
+                    labels.append(str(header).strip()[:100] or None)
+                    preserved[column_index] = table[header].astype(str).tolist()
+                    table[header] = HIDDEN
+                elif mode == 'mask' and not sensitive:
+                    kinds.append('hidden')
+                    labels.append(None)
+                    table[header] = HIDDEN
+                elif mode == 'mask':
+                    kinds.append(confirmed_label and 'salary' or kind.value)
+                    labels.append(None)
+                elif context_label and policy['business_context'] == 'keep' and not confirmed_label:
                     kinds.append('business_context')
                     labels.append(context_label)
                     preserved[column_index] = table[header].astype(str).tolist()
@@ -493,6 +829,42 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
                     kinds.append('hidden')
                     labels.append(None)
                     table[header] = HIDDEN
+            if unresolved:
+                error = ValueError('COLUMN_RULES_UNRESOLVED_SENSITIVE')
+                error.columns = unresolved
+                raise error
+            if unparseable:
+                error = ValueError('COLUMN_IDENTITY_UNPARSEABLE')
+                error.columns = sorted(unparseable, key=lambda letter: (len(letter), letter))
+                error.locations = identity_error_locations
+                error.location_count = identity_error_count
+                raise error
+            # Feed the parts through the same person/employee-id resolver as separate 姓名/工号 columns, on an
+            # isolated two-column frame (the engine only treats the exact headers as identity columns), seeded
+            # with the unified mapping, so tokens equal those of any other file. The cumulative mapping then
+            # seeds the main pass.
+            for column_index, (texts, cells, by_id) in virtual.items():
+                if by_id:
+                    preserved[column_index], combined = identities_by_employee_id(texts, cells, combined)
+                    continue
+                flat = [group for c in cells for group in (c or [])]
+                part = pd.DataFrame({'工号': [g.get('id', (0, 0, ''))[2] for g in flat],
+                                     '姓名': [g.get('name', (0, 0, ''))[2] for g in flat]}, dtype=object)
+                identity_pass = anonymize_dataframe(part, seed_mapping=combined, require_unique_people=True,
+                                                    allow_unverified_people=True, anonymize_job_title=True,
+                                                    anonymize_salary=policy['salary'] != 'keep')
+                combined = identity_pass.mapping
+                id_tokens = identity_pass.dataframe['工号'].fillna('').astype(str).tolist()
+                name_tokens = identity_pass.dataframe['姓名'].fillna('').astype(str).tolist()
+                rebuilt, cursor = [], 0
+                for text, groups in zip(texts, cells):
+                    count = len(groups or [])
+                    rebuilt.append(rebuild_identity_cell(text, groups, name_tokens[cursor:cursor + count],
+                                                         id_tokens[cursor:cursor + count]))
+                    cursor += count
+                preserved[column_index] = rebuilt
+            # Neutral headers: a placeholder column called "员工信息" must not be mistaken for a name column.
+            table.columns = [f'__pda_identity_{i}' if i in virtual else header for i, header in enumerate(table.columns)]
             masked = anonymize_dataframe(table, seed_mapping=combined, require_unique_people=True,
                                          allow_unverified_people=True, anonymize_job_title=True,
                                          anonymize_salary=policy['salary'] != 'keep')
@@ -501,22 +873,25 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
             context_state = AnonymizerState(seed_mapping=combined)
             rows = []
             for row_index, row in enumerate(masked.dataframe.fillna('').astype(str).values.tolist()):
-                row = [preserved[index][row_index] if index in preserved else value for index, value in enumerate(row)]
+                row = [preserved[index][row_index] if index in preserved else value for index, value in enumerate(row)][:len(kinds)]
                 row = [prepare_business_context(value, context_state, policy['salary'] != 'keep', aliases)
-                       if kind == 'business_context' else value for value, kind in zip(row, kinds)]
-                rows.append([value if not value or TOKEN.fullmatch(value) or kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value)
+                       if kind in {'business_context', 'questionnaire_feedback'} else value for value, kind in zip(row, kinds)]
+                rows.append([value if not value or TOKEN.fullmatch(value) or kind == 'kept' or kind == 'identity' and identity_value_ok(value) or kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value)
                              or kind in PERIOD_LABELS and payroll_value(value, kind) == value
                              or kind == 'business_metric' and business_metric_value(value) == value
-                             or kind == 'business_context'
+                             or kind in {'business_context', 'questionnaire_feedback'}
                              else HIDDEN for value, kind in zip(row, kinds)])
             combined = context_state.to_mapping_file()
-            audit_prepared(rows, kinds, policy)
+            audit_prepared(rows, kinds, policy, column_rules=rules and rules['echo'])
             headers = [f'field_{index+1}_{kind}' for index, kind in enumerate(kinds)]
             columns = [{'field': field, 'kind': kind, 'label': label} for field, kind, label in zip(headers, kinds, labels)]
-            audit_columns(columns, headers, policy)
+            audit_columns(columns, headers, policy, column_rules=rules and rules['echo'])
             staged.append((headers, rows, columns))
+            review_tokens.update(v for row in rows for v in row if v.startswith('PDA_REVIEW_'))
         if not staged:
             raise ValueError('NO_VISIBLE_TABLE')
+        if rules and any(s not in matched for action in ('mask', 'keep', 'identity') for s in rules['parsed'][action]):
+            raise ValueError('COLUMN_NOT_FOUND')
         identities.save(combined)
         run = uuid4().hex
         (private / f'{run}.mapping.json').write_text(combined.model_dump_json(indent=2), encoding='utf-8')
@@ -557,7 +932,7 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
                     os.replace(path, retired / name)
                 del manifest[name]
         manifest.update({Path(name).name:{'sha256':hashlib.sha256(Path(name).read_bytes()).hexdigest(),
-                                        'policy':policy, 'columns':columns}
+                                        'policy':policy, 'columns':columns, **({'column_rules': rules['echo']} if rules else {})}
                          for name, (_, _, columns) in zip(outputs, staged)})
         fd, pending = tempfile.mkstemp(dir=private)
         with os.fdopen(fd, 'w') as stream: json.dump(manifest, stream)
@@ -566,7 +941,9 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None):
         from local_dashboard import migrate_dashboard
         migrate_dashboard(display_settings['dashboard_dir'], state)
     return {'status':'prepared', 'anonymizer_version':VERSION, 'applied_policy':policy, 'prepared_files':outputs,
-            'data_rows':sum(len(rows) for _, rows, _ in staged)}
+            'data_rows':sum(len(rows) for _, rows, _ in staged),
+            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()),
+            **({'applied_column_rules': rules['echo']} if rules else {})}
 
 
 def clean_environment(state, client, inherited=None):

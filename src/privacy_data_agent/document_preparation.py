@@ -143,6 +143,9 @@ def _automatic_spans(text, mask_salary=True):
     return spans
 
 
+MAX_PASSES = 64
+
+
 def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_salary=True):
     rules = validate_document_rules(rules)
     text = extract_document_text(content, suffix.lower())
@@ -165,7 +168,9 @@ def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_s
         for match in re.finditer(re.escape(term), text):
             candidates.append((*match.span(), EntityType.CUSTOMER, term))
     prepared, reviews = text, set()
-    for attempt in range(4):
+    # Each pass tokenises what the previous pass exposed; run until nothing new is found.
+    # (A fixed 4 passes failed the final audit on paragraphs with many label words.)
+    for attempt in range(MAX_PASSES):
         if attempt:
             text = prepared
             candidates = _automatic_spans(text, mask_salary) if rules['mode'] != 'custom' else []

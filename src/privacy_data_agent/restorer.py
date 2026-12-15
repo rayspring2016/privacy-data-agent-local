@@ -1,22 +1,79 @@
 from __future__ import annotations
 
+import codecs
+import contextvars
 from io import BytesIO
 from pathlib import Path
+import re
 
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.workbook_metadata import replace_workbook_metadata
 from privacy_data_agent.workbook_names import rename_xlsx_sheets
 
 
+_CANONICAL_TOKEN = r"PDA_(?:REVIEW_)?[A-F0-9]{16}"
+_MESSAGES = {
+    "RESTORE_RESIDUAL_TOKENS": "还原未完成：文件中仍有 {count} 个编号在映射表里找不到，请确认选用的是生成这份文件时的映射表。",
+    "RESTORE_MAPPING_CONFLICT": "映射表有冲突：同一编号对应了不同类型的对象，请核对映射表后再还原。",
+    "RESTORE_INPUT_ENCODING": "文件不是 UTF-8 编码，无法安全还原；请另存为 UTF-8 后再试。",
+}
+
+
+class RestoreError(ValueError):
+    """args[0] is a stable code; str() is a Chinese message that never echoes tokens or originals."""
+
+    def __init__(self, code: str, **details) -> None:
+        super().__init__(code)
+        self.code = code
+        self.message = _MESSAGES[code].format(**details)
+
+    def __str__(self) -> str:
+        return self.message
+
+
+class _RestoreState:
+    def __init__(self, mapping: MappingFile) -> None:
+        self.table: dict[str, str] = {}
+        kinds = {}
+        for entry in mapping.entries:
+            if kinds.setdefault(entry.token, entry.entity_type) != entry.entity_type:
+                raise RestoreError("RESTORE_MAPPING_CONFLICT")
+            # Aliases of one entity share a token; the first (canonical) entry restores it.
+            self.table.setdefault(entry.token, entry.original)
+        known = [re.escape(token) for token in sorted(self.table, key=len, reverse=True)]
+        # One pass: an original that itself looks like a token is never replaced again, and
+        # canonical-looking tokens without a mapping entry are collected as residuals.
+        self.pattern = re.compile("|".join([*known, _CANONICAL_TOKEN]))
+        self.residual: set[str] = set()
+
+    def replace(self, text: str) -> str:
+        def swap(match: re.Match) -> str:
+            token = match.group()
+            if token in self.table:
+                return self.table[token]
+            self.residual.add(token)
+            return token
+
+        return self.pattern.sub(swap, text)
+
+    def finish(self) -> None:
+        if self.residual:
+            raise RestoreError("RESTORE_RESIDUAL_TOKENS", count=len(self.residual))
+
+
+_STATE: contextvars.ContextVar[_RestoreState | None] = contextvars.ContextVar("_restore_state", default=None)
+
+
 def _replace_all(text: str, mapping: MappingFile) -> str:
-    # Sort longest token first to avoid partial replacement (e.g. PDA_1 inside PDA_10)
-    for entry in sorted(mapping.entries, key=lambda e: len(e.token), reverse=True):
-        text = text.replace(entry.token, entry.original)
-    return text
+    state = _STATE.get()
+    return state.replace(text) if state is not None else _RestoreState(mapping).replace(text)
 
 
 def restore_report(report: str, mapping: MappingFile) -> str:
-    return _replace_all(report, mapping)
+    state = _RestoreState(mapping)
+    restored = state.replace(report)
+    state.finish()
+    return restored
 
 
 def _restore_docx(content: bytes, mapping: MappingFile) -> bytes:
@@ -161,14 +218,28 @@ def _restore_pdf(content: bytes, mapping: MappingFile) -> bytes:
 
 
 def restore_bytes(content: bytes, filename: str, mapping: MappingFile) -> bytes:
-    suffix = Path(filename).suffix.lower()
-    if suffix == ".xlsx":
-        return _restore_xlsx(content, mapping)
-    if suffix == ".docx":
-        return _restore_docx(content, mapping)
-    if suffix == ".pptx":
-        return _restore_pptx(content, mapping)
-    if suffix == ".pdf":
-        return _restore_pdf(content, mapping)
-    # Text-based: md, txt, html, htm
-    return _replace_all(content.decode("utf-8-sig"), mapping).encode("utf-8")
+    state = _RestoreState(mapping)
+    reset = _STATE.set(state)
+    try:
+        suffix = Path(filename).suffix.lower()
+        if suffix == ".xlsx":
+            restored = _restore_xlsx(content, mapping)
+        elif suffix == ".docx":
+            restored = _restore_docx(content, mapping)
+        elif suffix == ".pptx":
+            restored = _restore_pptx(content, mapping)
+        elif suffix == ".pdf":
+            restored = _restore_pdf(content, mapping)
+        else:
+            # Text-based: csv, md, txt, html, htm. A BOM on input is kept so Excel still opens CSV correctly.
+            try:
+                text = content.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raise RestoreError("RESTORE_INPUT_ENCODING") from None
+            restored = state.replace(text).encode("utf-8")
+            if content.startswith(codecs.BOM_UTF8):
+                restored = codecs.BOM_UTF8 + restored
+    finally:
+        _STATE.reset(reset)
+    state.finish()
+    return restored

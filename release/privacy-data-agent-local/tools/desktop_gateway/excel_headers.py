@@ -78,4 +78,5 @@ def workbook_tables(workbook, known_header):
         if len(set(headers)) != len(headers):
             raise ValueError('DUPLICATE_INPUT_HEADERS')
         data = [row for row in rows[index+1:] if tuple(label(v) for v in row) != selected]
-        yield headers, data
+        # Original 1-based sheet columns let column rules use letters/indexes without drift.
+        yield headers, data, {'sheet': sheet.title, 'columns': [i + 1 for i in used]}

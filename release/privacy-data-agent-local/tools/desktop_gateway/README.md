@@ -3,3 +3,24 @@
 These files preserve the Hook and broker changes used by the existing macOS deployment. They are maintenance references, not a standalone gateway installer. The existing trusted deployment must supply the pinned runtime and manifest, sandbox vendor, document_gateway, and other supporting modules. Client executables are discovered locally; no personal paths or business data are bundled.
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
+
+## Gateway 1.3.4 · engine 1.15.9
+
+The broker reports the gateway version independently of the engine version.
+Keep the six gateway modules together, including the hash-pinned
+`local_restore_excel.py`. Do not repoint a running client at an extracted ZIP.
+A matching verified runtime, manifest and sandbox runtime are required for integration tests.
+
+A successful anonymous input can support an explicit `*.outputs.json` manifest.
+Only same-directory XLSX, PPTX and PNG outputs are eligible. The hook checks
+the registered paths and file structure before recording digests. This check
+does not establish that all content is anonymous. Private restoration stays
+local and must never be sent back to a model.
+
+Identity parsing failures report column letters and 1-based data-row positions
+(up to 100 positions plus the total count), without original cell values.
+Existing employee-ID authority and feedback sanitization require explicit selectors.
+For synthetic tests use a temporary HOME, HOOK_PATH pointing to the isolated
+desktop_hook.py, and run pytest in this folder with the matching environment.
+Validate the installed broker separately with initialize, tools/list, prepare_file
+and read_prepared. A running client may still be using the prior broker process.

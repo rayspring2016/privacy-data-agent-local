@@ -268,8 +268,21 @@ def restore_report_file(
 ) -> LocalRestoreArtifacts:
     mapping = load_local_mapping(Path(mapping_path))
     report = Path(report_path).read_text(encoding="utf-8")
-    restored = restore_report(report, mapping)
     restored_path = Path(output_path)
+    if restored_path.exists():
+        raise FileExistsError("输出文件已存在，为避免覆盖已停止；请换一个输出路径或先移走旧文件。")
+    # Residual tokens or mapping conflicts raise here, before any output file exists.
+    restored = restore_report(report, mapping)
     restored_path.parent.mkdir(parents=True, exist_ok=True)
-    restored_path.write_text(restored, encoding="utf-8")
+    import os
+    import tempfile
+
+    fd, pending = tempfile.mkstemp(dir=restored_path.parent, prefix=".restore-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(restored)
+        os.replace(pending, restored_path)
+    finally:
+        if os.path.exists(pending):
+            os.unlink(pending)
     return LocalRestoreArtifacts(restored_report_path=restored_path)

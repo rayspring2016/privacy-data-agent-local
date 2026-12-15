@@ -84,9 +84,12 @@ class PrivacyIntentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir='/private/tmp') as directory:
             state = Path(directory) / 'state'
             prompt = '/private/tmp/unknown-input.pdf'
-            skill = Path('/Users/caochunlei/.agents/skills/interview-kit/SKILL.md')
-            if not skill.exists():
-                self.skipTest('interview-kit skill is not installed')
+            from unittest.mock import patch
+            home = Path(directory) / 'home'
+            skill = home / '.agents/skills/interview-kit/SKILL.md'
+            skill.parent.mkdir(parents=True)
+            skill.write_text('# Synthetic skill')
+            self.enterContext(patch.object(Path, 'home', return_value=home))
             call = lambda kind, **args: gate.hook(
                 dict(hook_event_name=kind, session_id='unknown-input-test', **args), state)
             call('UserPromptSubmit', prompt=prompt)

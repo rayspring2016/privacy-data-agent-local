@@ -106,7 +106,37 @@ def test_native_recalculation_of_lookup_and_sheet_references(recalculate, preser
     assert '张三' not in result.sheetnames
 
 
-@pytest.mark.xfail(strict=True, reason='ISSUE-003: dynamic cell-based sheet selectors are not remapped')
+@pytest.mark.parametrize("quoted", [True, False])
+def test_indirect_selector_preserves_shared_id_and_unrelated_text(quoted):
+    book = Workbook()
+    book.active.title = '张三'
+    book.active.append(['姓名', '金额'])
+    book.active.append(['张三', 2300])
+    view = book.create_sheet('View')
+    view.append(['姓名', '金额', '同一个人', '普通文本'])
+    formula = '=INDIRECT("\'"&$A$2&"\'!B2")' if quoted else '=INDIRECT( $A$2 & "!B2" )'
+    view.append(['张三', formula, '=A2', '非引用'])
+    source = BytesIO()
+    book.save(source)
+    masked = anonymize_xlsx_bytes(source.getvalue(), anonymize_salary=False)
+    output = load_workbook(BytesIO(masked.workbook_bytes))
+    label = output['View']['A2'].value
+    assert label == output.worksheets[0]['A2'].value and label.startswith('PDA_')
+    assert output['View']['C2'].value == '=A2'
+    assert output['View']['D2'].value == '非引用'
+    translated = output['View']['B2'].value
+    assert output.sheetnames[0] in translated and label in translated
+    assert '$A$2' in translated and '张三' not in translated
+
+
+def test_unrelated_dynamic_reference_and_external_text_are_unchanged():
+    from openpyxl.formula.tokenizer import Tokenizer
+    from privacy_data_agent.workbook_names import dynamic_sheet_selectors
+    for formula in ['=A2&"!B2"', '=INDIRECT(A2&"suffix!B2")',
+                    '=INDIRECT("[other.xlsx]"&A2&"!B2")', '=INDIRECT(A2&"B2")']:
+        assert not list(dynamic_sheet_selectors(Tokenizer(formula)))
+
+
 def test_native_dynamic_sheet_selector_remains_valid(recalculate):
     book = Workbook()
     book.active.title = '张三'

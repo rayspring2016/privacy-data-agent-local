@@ -361,8 +361,7 @@ def anonymize_upload(
         raise ValueError("分析核验模式需要结构化表格，不支持 DOCX/PDF。")
     seed: MappingFile | None = seed_mapping
     if seed is None and seed_mapping_filename and seed_mapping_content:
-        seed_path = _write_temp_mapping(seed_mapping_filename, seed_mapping_content)
-        seed = load_local_mapping(seed_path)
+        seed = _load_temp_mapping(seed_mapping_filename, seed_mapping_content)
     if consistent_ids:
         if Path(filename).suffix.lower() in {".docx", ".pdf"}:
             raise ValueError("统一人员编号需要结构化表格，DOCX/PDF 请使用新编号模式。")
@@ -577,8 +576,7 @@ def anonymize_batch(
     # Load initial seed if provided
     accumulated: MappingFile | None = seed_mapping
     if accumulated is None and first_seed_filename and first_seed_content:
-        seed_path = _write_temp_mapping(first_seed_filename, first_seed_content)
-        accumulated = load_local_mapping(seed_path)
+        accumulated = _load_temp_mapping(first_seed_filename, first_seed_content)
     if consistent_ids:
         with UnifiedIdentityStore(accumulated) as identities:
             result = anonymize_batch(
@@ -810,7 +808,7 @@ def restore_report_upload(
     decryption_key: str | None = None,
 ) -> dict[str, bytes | str]:
     # Attempt encrypted JSON first (Fernet-encrypted .json file), fall back to plain.
-    mapping_path = _write_temp_mapping(mapping_filename, mapping_content)
+    mapping = None
     if decryption_key:
         try:
             mapping_json_str = decrypt_mapping_json(mapping_content, decryption_key)
@@ -819,13 +817,22 @@ def restore_report_upload(
             mapping = MappingFile.model_validate_json(mapping_json_str)
         except Exception:
             # Not a valid encrypted JSON — fall back to plain load.
-            mapping = load_local_mapping(mapping_path)
-    else:
-        mapping = load_local_mapping(mapping_path)
+            mapping = None
+    if mapping is None:
+        mapping = _load_temp_mapping(mapping_filename, mapping_content)
     restored = restore_bytes(report_content, report_filename, mapping)
     stem = Path(report_filename).stem
     suffix = Path(report_filename).suffix.lower()
     return {"content": restored, "filename": f"{stem}.restored{suffix}"}
+
+
+def _load_temp_mapping(filename: str, content: bytes):
+    """Load a mapping from uploaded bytes; the plaintext temp copy never outlives the call."""
+    path = _write_temp_mapping(filename, content)
+    try:
+        return load_local_mapping(path)
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def _write_temp_mapping(filename: str, content: bytes) -> Path:

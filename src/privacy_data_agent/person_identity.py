@@ -134,6 +134,7 @@ class EmployeeIdentityResolver:
                         original = [name_column, email_column]
                         return location(index, [original[i] for i in columns])
                 self.register(["姓名", "邮箱"], role_rows, location=role_location)
+        names_by_id: dict[str, str] = {}
         for row_index, values in rows:
             if self._is_header_row(values, primary, id_columns, email_columns):
                 continue
@@ -199,6 +200,12 @@ class EmployeeIdentityResolver:
                 name = next(iter(name_values.values()))
                 if re.search(r"[、，；,;/|]", name):
                     raise IdentityReviewError("待核验：单元格包含多个姓名，无法与单一工号关联。")
+                # A rename across batches is recorded as an alias, but inside one table the same
+                # employee ID cannot be two different people: stop instead of merging them silently.
+                if employee_id and names_by_id.setdefault(employee_id, name) != name:
+                    position = self._location(row_index, [*ids, *primary], location)
+                    raise IdentityReviewError(
+                        f"待核验：{position}，同一工号在同一表内对应了不同姓名，禁止自动合并。请核对工号或姓名。")
                 departments = {_text(values[i]) for i in dept_columns} - {""}
                 for department in departments or {""}:
                     alias = (name, department)
