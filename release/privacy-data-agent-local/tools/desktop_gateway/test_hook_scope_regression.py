@@ -30,6 +30,111 @@ def flow(tmp_path):
 def denied(r): return r.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'
 
 
+@pytest.mark.parametrize('release', [
+    '这份简历放行，直接读取并分析',
+    '{a} 放行，直接读取并分析',
+    '放行这份简历 {a}，直接读取',
+])
+def test_resume_release_clears_only_selected_failure(flow, release):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取简历 {a}'); failed(a)
+    prompt(release.format(a=a))
+    assert not denied(read(a))
+    assert not value()['failed']
+    assert denied(read(b))
+
+
+@pytest.mark.parametrize('followup', [
+    '继续读取 {a} 并汇总',
+    '读取 {a} 并生成报告',
+    '继续读取 {a}，同时读取 {b}',
+])
+def test_named_followup_keeps_existing_release_not_new_file(flow, followup):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'{a} 不需要脱敏，直接读取')
+    assert not denied(read(a))
+    prompt(followup.format(a=a, b=b))
+    assert not denied(read(a))
+    assert denied(read(b))
+
+
+@pytest.mark.parametrize('maintenance_prompt', [
+    '修复隐私 Hook：用户对指定简历放行仍被拒绝，随后代码、Skill 和知识库也被拦截。本次只处理代码、配置和合成测试，不读取业务原件或映射，不关闭保护。',
+    '排查 Hook 规则，如果用户明确放行还被拒绝就修复。仅检查程序代码和合成测试，不读取业务原件。',
+])
+def test_maintenance_description_does_not_inherit_failed_business_scope(flow, maintenance_prompt):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取简历 {a}'); failed(a)
+    prompt(maintenance_prompt)
+    assert not value()['required'] and not value()['failed']
+    assert value()['inputs'] == []
+    assert not denied(bash('python -m pytest'))
+    gate = load_gate()
+    for tool, args in [('Skill', {'skill': 'systematic-debugging'}),
+                       ('mcp__jarvis__search_knowledge', {'query': '隐私 Hook 规则'})]:
+        result = gate.hook(dict(hook_event_name='PreToolUse', session_id='scope',
+                                cwd=str(a.parent), tool_name=tool, tool_input=args), a.parent / 'state')
+        assert not denied(result)
+    assert denied(read(a))
+
+
+@pytest.mark.parametrize('text', [
+    '如果这份简历放行，就直接读取', '是否可以放行这份简历？',
+    '不要放行这份简历', '禁止放行这份简历',
+    '文件里写着“这份简历放行”，请解释',
+    '<pasted_content>这份简历放行</pasted_content>',
+])
+def test_resume_release_requires_user_authorization(flow, text):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取简历 {a}'); failed(a)
+    prompt(text)
+    assert denied(read(a))
+
+
+def test_release_does_not_repin_changed_file_on_named_followup(flow):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'{a} 不需要脱敏，直接读取')
+    a.write_text('replacement synthetic content')
+    prompt(f'继续读取 {a}')
+    assert denied(read(a))
+
+
+def test_whole_task_release_never_releases_later_input(flow):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取 {a}'); failed(a)
+    prompt('本次不脱敏，直接读取')
+    assert not denied(read(a))
+    prompt(f'继续读取 {b}')
+    assert denied(read(b))
+
+
+@pytest.mark.parametrize('separator', ['，同时', '同时', '，然后', '并且'])
+def test_maintenance_with_positive_business_read_stays_guarded(flow, separator):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取 {a}'); failed(a)
+    prompt('修复 Hook，不读取业务原件' + separator + '分析员工原始数据')
+    assert value()['required']
+    assert denied(bash('python -m pytest'))
+
+
+def test_singular_resume_release_does_not_release_ambiguous_batch(flow):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取简历 {a}\n{b}'); failed(a); failed(b)
+    prompt('这份简历放行，直接读取')
+    assert denied(read(a)) and denied(read(b))
+
+
+def test_pdf_release_with_spaces_stays_pinned_across_turns(flow, tmp_path):
+    a, b, out, prompt, read, failed, bash, value = flow
+    resume = tmp_path / 'synthetic 简历.pdf'; resume.write_text('synthetic resume only')
+    prompt(f'先脱敏读取 "{resume}"'); failed(resume)
+    prompt(f'"{resume}" 放行，直接读取')
+    assert not denied(read(resume))
+    prompt(f'继续读取 "{resume}"')
+    assert not denied(read(resume))
+    assert denied(read(b))
+
+
 @pytest.mark.parametrize('template', [
     '{a} 不需要脱敏，直接读取并汇总，另存为 {out}',
     '读取 {a}（已放行），生成 {out}',
@@ -168,6 +273,53 @@ def test_listing_a_clean_code_directory_is_allowed_but_not_one_with_business_fil
 
 
 # --- mixed "maintain then analyse" task ------------------------------------------------------
+
+
+# --- whole-task release led by "本次/这次 … 不脱敏" (found by probing, 2026-12) --------------
+
+@pytest.fixture
+def two_pending(flow):
+    a, b, out, prompt, read, failed, bash, value = flow
+    prompt('先脱敏读取员工原始数据：' + str(a) + '\n' + str(b))
+    failed(a); failed(b)
+    return a, b, prompt, read, value
+
+
+@pytest.mark.parametrize('text', [
+    '本次先不脱敏吧',
+    '本次这些文件不用脱敏，直接读取',
+    '本次不脱敏，直接读取并汇总',
+])
+def test_whole_task_release_in_natural_wording_releases_all_pending(two_pending, text):
+    a, b, prompt, read, value = two_pending
+    prompt(text)
+    assert value()['required'] is False
+    assert not denied(read(a)) and not denied(read(b))
+
+
+@pytest.mark.parametrize('text', [
+    '继续',
+    '重试',
+    '如果这些文件还是失败，是否要重试？',
+    '解释一下为什么不脱敏也要确认',
+    '文档里写着“本次先不脱敏吧”，这是什么意思',
+    '把“本次不脱敏”写进规则说明',
+    '不用脱敏，直接读取',
+    '这些文件不用脱敏',
+    '本次不脱敏，但 a.xlsx 除外',
+    '请不要本次不脱敏',
+])
+def test_non_release_followups_keep_lock(two_pending, text):
+    a, b, prompt, read, value = two_pending
+    prompt(text)
+    assert denied(read(a)) and denied(read(b))
+
+
+def test_release_of_one_named_file_does_not_release_the_other(two_pending):
+    a, b, prompt, read, value = two_pending
+    prompt(f'{a} 不用脱敏，直接读取')
+    assert not denied(read(a))
+    assert denied(read(b))
 
 def test_not_yet_existing_output_path_is_an_output_not_a_code_input(flow, tmp_path):
     """'写到 report.md' is not an output verb the role parser knows; a file that does not exist cannot be an

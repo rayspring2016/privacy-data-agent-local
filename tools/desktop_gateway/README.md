@@ -4,7 +4,13 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
-## Gateway 1.3.4 · engine 1.15.9
+## Gateway 1.3.5 · engine 1.15.9
+
+Explicit file release also accepts natural resume wording. Later mentions of the
+same input keep its pinned approval; a new input remains protected. Code-only
+maintenance starts a fresh scope even when its description quotes the prior
+release failure. Failed data tasks, changed inputs and private displays remain
+guarded. Hook commands and their client trust settings are unchanged.
 
 The broker reports the gateway version independently of the engine version.
 Keep the six gateway modules together, including the hash-pinned

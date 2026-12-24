@@ -72,15 +72,41 @@ def instructions(prompt):
 
 def release_request(text):
     text = re.sub(PATH_PATTERN, ' [input] ', request_text(text), flags=re.I).removesuffix(' 不需要脱敏').strip(' ，,。.!！\n（）()')
-    return bool(re.fullmatch(r'(?:请)?(?:已)?(?:这(?:些|份|几份|\d+份)|本次(?:指定)?|上述|以上)?(?:文件|表格|数据)?(?:全部|都)?(?:直接)?放行(?:这些|这份|本次|文件|表格|数据|\s|\[input\])*', text))
+    if re.search(r'是否|要不要|需不需要|如果|假如|禁止|不要|不准|请勿|未放行|不放行', text):
+        return False
+    target = r'(?:这(?:些|份|几份|\d+份)|本次(?:指定)?|上述|以上|该)?(?:文件|表格|数据|简历|输入)?'
+    statement = (r'(?:请)?(?:已)?' + target + r'(?:\s*\[input\])*\s*(?:全部|都)?(?:直接)?放行'
+                 r'(?:这些|这份|本次|指定|文件|表格|数据|简历|输入|\s|\[input\])*')
+    return any(re.fullmatch(statement, clause.strip(' （）()'))
+               for clause in re.split(r'[，,。；;\n]', text))
 
+
+
+WHOLE_TASK_RELEASE = (r'(?:本次|这次)(?:指定|已指定)?(?:的)?(?:这些|这几份|全部)?(?:文件|表格|数据|输入)?'
+                      r'(?:全部|都|均)?(?:先|再)?(?:就)?(?:不用|不需要|无需|不做|不要|不)(?:再)?(?:进行)?脱敏(?:吧|了)?')
+
+
+def whole_task_release(prompt):
+    """Only a message that *leads* with "本次/这次 … 不脱敏" releases this task's pending inputs.
+
+    Quotes, pasted blocks and code fences are dropped first, so a discussed or quoted
+    instruction never qualifies. Any exception or negation after the statement keeps the lock.
+    """
+    text = request_text(prompt).strip()
+    match = re.match(r'^(?:' + WHOLE_TASK_RELEASE + r')(?=[，,。；;！!\s]|$)', text)
+    if not match:
+        return False
+    return not re.search(r'但是|但|不过|除了|仅(?:仅)?|只有|不要放行|不准|禁止|请勿|不要', text[match.end():])
 
 
 def maintenance_request(text, matches):
+    # A prohibition on reading originals is a maintenance boundary, not a data-read request.
+    actions = re.sub(r'(?:不|不要|禁止|不再)(?:读取|读入|打开|处理|分析)'
+                     r'(?:(?!同时|然后|并且|并读取|并分析|但)[^，,。；;\n])*', '', text)
     return (not any(Path(m.group()).suffix.lower() in BUSINESS_SUFFIXES for m in matches) and
             bool(re.search(r'修复|维护|调试|排查|诊断|恢复|彻底解决', text)) and
             bool(re.search(r'程序|代码|网关|hook|配置|脱敏', text, re.I)) and
-            not re.search(r'(?:读取|分析|处理).{0,6}(?:员工|客户|原件|业务(?:数据|原始)|名单)', text))
+            not re.search(r'(?:读取|分析|处理).{0,6}(?:员工|客户|原件|业务(?:数据|原始)|名单)', actions))
 
 
 
@@ -178,6 +204,7 @@ def task_scope(prompt, previous):
     inputs, outputs = [], []
     declarations = request_text(prompt)
     matches = list(re.finditer(PATH_PATTERN, declarations, re.I))
+    prior_by_path = {v['path']: v for v in previous.get('inputs', [])}
     if maintenance_request(text, matches):
         return {'version': 2, 'required': False, 'inputs': [], 'outputs': [], 'prepared': [], 'failed': False}
     if independent_code_request(text, matches):
@@ -198,6 +225,15 @@ def task_scope(prompt, previous):
         if kind == 'unknown' and len(matches) == 1:
             inferred = role(text)
             if inferred != 'output': kind = inferred
+        following = next((m.start() for m in matches if m.start() > match.start()), len(declarations))
+        trailing = re.split(r'[\n，,；;]', declarations[match.end():following])[0]
+        prior_item = prior_by_path.get(path)
+        if (kind == 'unknown' and prior_item and
+                prior_item['role'] in {'safe', 'template', 'code'} and
+                not explicit_privacy(prefix + trailing)):
+            # Preserve the original approval identity; a follow-up must never re-pin changed bytes.
+            inputs.append(dict(prior_item))
+            continue
         if kind == 'unknown' and required and len(matches) == 1:
             kind = 'sensitive'
         if kind == 'safe' and required and len(matches) == 1 and re.search(r'重新.{0,4}脱敏|再次.{0,4}脱敏|re.?anonymi[sz]', text, re.I):
@@ -224,7 +260,19 @@ def task_scope(prompt, previous):
     prior = previous.get('inputs', [])
     followup = (re.search(r'继续|接下来|刚才|上面|本次|这份|这些|该文件|该表', text) and
                 re.search(READ_ACTION + r'|统计|报告|导出|生成|计算', text, re.I))
-    if not matches and prior and not explicit_privacy(text) and (
+    if whole_task_release(prompt) and prior and not matches and not explicit_privacy(text):
+        merged = {v['path']: dict(v) for v in prior}
+        for item in merged.values():
+            item['role'] = 'safe'
+            item['ready'] = False
+            try:
+                status = os.stat(item['path'], follow_symlinks=False)
+                item['identity'] = [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns]
+            except OSError:
+                pass
+        return dict(previous, inputs=list(merged.values()), required=False, confirmation_required=False,
+                    failed_inputs=[], failed=False, implicit_pending=False)
+    if not matches and prior and not explicit_privacy(text) and role(text) not in {'safe', 'template'} and (
             followup or re.search(r'放行', text) and not release_request(text)):
         return dict(previous)
     batch = re.search(r'(?:这|上述|以上|刚才的|本次指定的?)\s*([0-9]+|[一二三四五六七八九十两])\s*份', text)
@@ -246,7 +294,8 @@ def task_scope(prompt, previous):
                 if count != len(prior):
                     return dict(previous, confirmation_required=True)
                 selected = {v['path'] for v in prior}
-            elif release_request(text.removesuffix(' 不需要脱敏')):
+            elif (release_request(text.removesuffix(' 不需要脱敏')) and
+                  not re.search(r'这份|该(?:文件|表格|简历)|这(?:个|一份)', text)):
                 selected = {v['path'] for v in prior}
             elif len(pending) == 1:
                 selected = {pending[0]['path']}
@@ -270,6 +319,14 @@ def task_scope(prompt, previous):
                 failures.discard('*')
             value.update(failed_inputs=sorted(failures), failed=bool(failures))
             return value
+    if inputs and prior and (followup or any(v['path'] in prior_by_path for v in inputs)):
+        merged = {v['path']: v for v in inputs}
+        for item in prior:
+            merged.setdefault(item['path'], dict(item))
+        value = dict(previous, inputs=list(merged.values()),
+                     outputs=list(dict.fromkeys(previous.get('outputs', []) + outputs)))
+        value['required'] = any(v['role'] == 'sensitive' for v in value['inputs'])
+        return value
     required = required or any(item['role'] == 'sensitive' for item in inputs)
     return {'version': 2, 'required': required, 'inputs': inputs, 'outputs': outputs,
             'prepared': [], 'failed': False, 'implicit_pending': required and not any(v['role'] == 'sensitive' for v in inputs),
