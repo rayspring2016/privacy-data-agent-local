@@ -26,6 +26,9 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parent
 ENGINE = ROOT / 'runtime' / 'v1.15.9'
 sys.path.insert(0, str(ENGINE / 'src'))
+if str(ROOT) not in sys.path: sys.path.insert(1, str(ROOT))
+import pii_identifiers
+pii_identifiers = importlib.reload(pii_identifiers)
 from privacy_data_agent.anonymizer import anonymize_dataframe
 from privacy_data_agent.detectors import detect_column_entity_type, detect_optional_column_entity_type
 from privacy_data_agent import identity_store
@@ -103,7 +106,7 @@ def table_context_policy(path, policy):
     if not isinstance(path, str) or not Path(path).is_absolute():
         raise ValueError('INVALID_DOCUMENT_RULES')
     try:
-        raw = source_snapshot(Path(path))
+        raw = source_snapshot(resolve_system_alias(Path(path)))
         if len(raw) > 1024:
             raise ValueError('INVALID_DOCUMENT_RULES')
         profile = json.loads(raw.decode('utf-8-sig'))
@@ -114,11 +117,37 @@ def table_context_policy(path, policy):
     return validate_policy({**policy, 'business_context': 'keep'})
 
 
+def identifier_spans(text, mask_salary):
+    """Identifiers the engine's patterns miss, as engine-style spans with a canonical original."""
+    from privacy_data_agent.models import EntityType
+    kinds = {'id_number': EntityType.ID_NUMBER, 'bank_account': EntityType.BANK_ACCOUNT, 'phone': EntityType.PHONE,
+             'email': EntityType.EMAIL, 'person': EntityType.EMPLOYEE, 'salary': EntityType.SALARY}
+    return [(start, end, kinds.get(kind, EntityType.CUSTOMER), value)
+            for start, end, kind, value in pii_identifiers.find(text, deep=True, salary=mask_salary)]
+
+
+def mask_missed_identifiers(text, mapping, mask_salary):
+    """Second pass over engine output; repeats because one replacement can expose the next match."""
+    from privacy_data_agent.anonymizer import AnonymizerState
+    from privacy_data_agent.models import EntityType
+    registry = AnonymizerState(seed_mapping=mapping)
+    for _ in range(8):
+        spans = identifier_spans(text, mask_salary)
+        if not spans: break
+        parts, cursor = [], 0
+        for start, end, kind, original in spans:
+            key = 'unverified:document:' + original if kind == EntityType.EMPLOYEE else None
+            parts.extend([text[cursor:start], registry.token_for(kind, original, identity_key=key)]); cursor = end
+        text = ''.join(parts) + text[cursor:]
+    return text, registry.to_mapping_file()
+
+
 def business_context_spans(text, mask_salary):
     from privacy_data_agent.document_preparation import _automatic_spans
     from privacy_data_agent.models import EntityType
     return [span for span in _automatic_spans(text, mask_salary)
-            if not (span[2] == EntityType.EMPLOYEE and text[max(0, span[0]-1):span[0]+1] == '每周')]
+            if not (span[2] == EntityType.EMPLOYEE and text[max(0, span[0]-1):span[0]+1] == '每周')
+            ] + identifier_spans(text, mask_salary)
 
 
 def audit_business_context(text, mask_salary):
@@ -533,10 +562,19 @@ def salary_number(value):
     return format(Decimal(text.replace(',', '')), 'f')
 
 
+def require_privacy_settings(policy, column_rules=None, document_rules_path=None):
+    """Caller authentication never substitutes for explicit privacy settings; no default is applied."""
+    if policy is not None:
+        validate_policy(policy)
+    # A non-None column_rules without any selector is rejected by validate_column_rules.
+    if validate_column_rules(column_rules) is None and not policy and document_rules_path is None:
+        raise ValueError('PRIVACY_POLICY_REQUIRED')
+
+
 def publication_record(record):
-    # Previously published artifacts used a digest string and the strict default.
-    if isinstance(record, str):
-        return record, validate_policy({})
+    # Records without their own policy (bare digest strings included) are never completed with a default.
+    if isinstance(record, str) or type(record) is dict and record.get('policy') in (None, {}):
+        raise ValueError('REPUBLISH_REQUIRED')
     if type(record) is not dict or set(record) not in ({'sha256', 'policy'}, {'sha256', 'policy', 'columns'}, {'sha256', 'policy', 'columns', 'column_rules'}, {'sha256', 'policy', 'columns', 'document_rules', 'document_mode'}):
         raise ValueError('ARTIFACT_CHANGED')
     if 'document_rules' in record:
@@ -592,6 +630,13 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None, column_rules=N
             if kind == 'document_text':
                 from privacy_data_agent.document_preparation import audit_document_text
                 audit_document_text(value, document_rules, policy['salary'] != 'keep')
+                from privacy_data_agent.document_preparation import validate_document_rules
+                missed = (identifier_spans(value, policy['salary'] != 'keep')
+                          if validate_document_rules(document_rules)['mode'] != 'custom' else [])
+                if missed:
+                    error = ValueError('DOCUMENT_AUDIT_FAILED')
+                    error.diagnostics = {kind: sum(str(s[2]) == kind for s in missed) for kind in {str(s[2]) for s in missed}}
+                    raise error
                 continue
             if kind in {'business_context', 'questionnaire_feedback'}:
                 audit_business_context(value, policy['salary'] != 'keep')
@@ -668,12 +713,27 @@ def coverage_warnings(snapshot, suffix):
     return found
 
 
+def resolve_system_alias(source):
+    """Spell macOS's own /tmp and /var links as their targets; every other link stays and is rejected."""
+    source = source.absolute()
+    parts = source.parts
+    if len(parts) > 2 and parts[1] in {'tmp', 'var'}:
+        target = f'/private/{parts[1]}'
+        if os.path.islink(f'/{parts[1]}') and os.path.realpath(f'/{parts[1]}') == target:
+            return Path(target, *parts[2:])
+    return source
+
+
 def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, column_rules=None):
+    require_privacy_settings(policy, column_rules, document_rules_path)   # before the original is touched
     import pandas as pd
-    policy = validate_policy({'salary': 'mask'} if policy is None else policy)
+    policy = validate_policy({} if policy is None else policy)
     rules = validate_column_rules(column_rules)
     source = Path(source).expanduser()
-    display_settings = local_display_settings(source)
+    canonical = resolve_system_alias(source)
+    # A local-only policy may be registered under either spelling.
+    display_settings = local_display_settings(source) or local_display_settings(canonical)
+    source = canonical
     if source.is_symlink() or source.suffix.lower() not in {'.csv', '.xlsx', '.docx', '.pdf'} or not source.is_file():
         raise ValueError('UNSUPPORTED_OR_LINKED_INPUT')
     if any(parent.is_symlink() for parent in source.parents):
@@ -715,14 +775,15 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                         or financial_label(header) or payroll_kind(header) or business_number_label(header)
                         or policy['business_context'] == 'keep' and business_context_label(header))
             for headers, values, info in workbook_tables(workbook, known_header):
-                tables.append(pd.DataFrame(values, columns=headers).fillna('').astype(str))
+                # Blank dates (NaT) ignore the first fill and survive astype(str) as NaN; fill again as text.
+                tables.append(pd.DataFrame(values, columns=headers).fillna('').astype(str).fillna(''))
                 table_info.append(info)
         finally:
             workbook.close()
     private = state / 'private'
     private.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(private, 0o700)
-    staged, review_tokens = [], set()
+    staged, review_tokens, kept_warnings = [], set(), []
     matched = set()
     with UnifiedIdentityStore() as identities:
         combined = identities.mapping
@@ -734,12 +795,15 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
             unresolved, unparseable, virtual = [], set(), {}
             identity_error_locations = []
             identity_error_count = 0
-            aliases = set()
+            aliases, people = set(), set()
             for header in table.columns:
                 entity = detect_column_entity_type(str(header))
                 if entity and entity.value not in {'salary', 'job_title'}:
                     for value in table[header]:
-                        aliases.update(part.strip() for part in re.split(r'[、,，;；]', str(value)) if part.strip())
+                        parts = [part.strip() for part in re.split(r'[、,，;；]', str(value)) if part.strip()]
+                        aliases.update(parts)
+                        if entity.value == 'employee': people.update(p for p in parts if 2 <= len(p) <= 20)
+            name_lengths = sorted({len(name) for name in people})
             kinds = []
             labels, preserved = [], {}
             for column_index, header in enumerate(table.columns):
@@ -754,6 +818,14 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 context_label = business_context_label(header)
                 sensitive = bool(kind or confirmed_label)
                 mode = overrides.get(column_index) or (rules['echo']['others'] if rules else 'auto')
+                if mode == 'keep' and not sensitive:
+                    # A harmless header can still hold names or numbers: named columns warn, the rest need a decision.
+                    exposed = sum(bool(pii_identifiers.find(value, deep=True)) or pii_identifiers.names_in(value, people, name_lengths)
+                                  for value in table[header].astype(str))
+                    if exposed and column_index in overrides:
+                        kept_warnings.append({'code': 'KEPT_COLUMN_HAS_IDENTIFIERS', 'count': exposed,
+                                              'column': _column_letter(info['columns'][column_index])})
+                    sensitive = bool(exposed)
                 if mode == 'keep' and column_index not in overrides and sensitive:
                     # Never keep an auto-detected sensitive column by default: the user must decide.
                     unresolved.append(_column_letter(info['columns'][column_index]))
@@ -788,7 +860,10 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                     kinds.append('kept')
                     labels.append(str(header).strip()[:100] or None)
                     preserved[column_index] = table[header].astype(str).tolist()
-                    table[header] = HIDDEN
+                    # The kept text comes back from `preserved`. Ids, emails and id numbers stay for person matching;
+                    # a shared placeholder here would make every row look like the same employee.
+                    if not kind or kind.value not in {'employee_id', 'email', 'id_number'}:
+                        table[header] = ''
                 elif mode == 'mask' and not sensitive:
                     kinds.append('hidden')
                     labels.append(None)
@@ -942,7 +1017,7 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
         migrate_dashboard(display_settings['dashboard_dir'], state)
     return {'status':'prepared', 'anonymizer_version':VERSION, 'applied_policy':policy, 'prepared_files':outputs,
             'data_rows':sum(len(rows) for _, rows, _ in staged),
-            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()),
+            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()) + kept_warnings,
             **({'applied_column_rules': rules['echo']} if rules else {})}
 
 
@@ -1052,21 +1127,26 @@ def main():
     item.add_argument('--keep-salary', action='store_true', help='本次保留数字薪资金额；身份字段仍脱敏')
     item.add_argument('--keep-payroll-period', action='store_true', help='本次保留薪资所属年月；个人日期仍隐藏')
     item.add_argument('--keep-salary-labels', action='store_true', help='本次保留白名单内薪资项目列名')
+    item.add_argument('--mask-all', action='store_true', help='明确选择全部脱敏；未给任何策略参数时拒绝处理')
     item = sub.add_parser('launch'); item.add_argument('client', choices=['codex','claude']); item.add_argument('args', nargs=argparse.REMAINDER)
     item = sub.add_parser('login'); item.add_argument('client', choices=['codex','claude'])
     args = parser.parse_args()
     try:
         if args.action == 'prepare':
+            chosen = args.mask_all or args.keep_salary or args.keep_payroll_period or args.keep_salary_labels
             result = prepare(args.source, args.state, {
                 'salary':'keep' if args.keep_salary else 'mask',
                 'payroll_period':'keep' if args.keep_payroll_period else 'mask',
-                'salary_labels':'keep' if args.keep_salary_labels else 'mask'})
+                'salary_labels':'keep' if args.keep_salary_labels else 'mask'} if chosen else None)
         elif args.action == 'init': init_state(args.state); result = {'status':'initialized','workspace':str(args.state / 'workspace')}
         elif args.action=='login':return launch(args.client,args.state,[],login=True)
         else: return launch(args.client, args.state, args.args)
         print(json.dumps(result, ensure_ascii=False)); return 0
-    except Exception:
-        print('{"status":"blocked","reason":"LOCAL_PRIVACY_CHECK_FAILED"}'); return 1
+    except Exception as error:
+        # Only these two fixed tokens are echoed; other exception text may carry paths or values.
+        token = error.args[0] if type(error) is ValueError and len(error.args) == 1 else None
+        reason = token if token in ('PRIVACY_POLICY_REQUIRED', 'REPUBLISH_REQUIRED') else 'LOCAL_PRIVACY_CHECK_FAILED'
+        print(json.dumps({'status': 'blocked', 'reason': reason}, separators=(',', ':'))); return 1
 
 
 if __name__ == '__main__':

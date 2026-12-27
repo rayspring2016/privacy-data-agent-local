@@ -42,11 +42,11 @@ def book(tmp_path, hidden=False, media=False):
 
 
 def test_plain_workbook_has_no_warnings(tmp_path):
-    assert gateway.call('prepare_file', {'source_path': str(book(tmp_path))}, tmp_path / 's').get('warnings', []) == []
+    assert gateway.call('prepare_file', {'source_path': str(book(tmp_path)), 'policy': {'salary': 'mask'}}, tmp_path / 's').get('warnings', []) == []
 
 
 def test_hidden_sheet_and_images_are_reported(tmp_path):
-    result = gateway.call('prepare_file', {'source_path': str(book(tmp_path, hidden=True, media=True))}, tmp_path / 's')
+    result = gateway.call('prepare_file', {'source_path': str(book(tmp_path, hidden=True, media=True)), 'policy': {'salary': 'mask'}}, tmp_path / 's')
     codes = {w['code'] for w in result['warnings']}
     assert {'XLSX_HIDDEN_SHEETS_SKIPPED', 'XLSX_IMAGES_NOT_PROCESSED'} <= codes
     assert next(w for w in result['warnings'] if w['code'] == 'XLSX_HIDDEN_SHEETS_SKIPPED')['count'] == 1
@@ -56,5 +56,5 @@ def test_unmatched_people_are_reported_not_silently_prepared(tmp_path):
     path = tmp_path / 'p.csv'
     path.write_text('姓名,备注\n测试甲,x\n', encoding='utf-8')
     # force a review token into the output by marking the person unverified
-    result = gateway.call('prepare_file', {'source_path': str(path)}, tmp_path / 's')
+    result = gateway.call('prepare_file', {'source_path': str(path), 'policy': {'salary': 'mask'}}, tmp_path / 's')
     assert 'review_count' in result

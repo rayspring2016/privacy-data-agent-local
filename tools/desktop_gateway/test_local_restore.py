@@ -13,19 +13,20 @@ import pytest
 
 
 ROOT = Path(__file__).parent
+APP = Path('/Users/caochunlei/.local/share/ai-file-privacy-app')
 sys.path.insert(0, str(ROOT))
 
 
-def module(name, filename):
+def module(name, filename, installed=False):
     item = types.ModuleType(name)
-    item.__file__ = str(ROOT / filename)
+    item.__file__ = str((APP if installed else ROOT) / filename)
     exec(compile((ROOT / filename).read_bytes(), item.__file__, 'exec'), item.__dict__)
     return item
 
 
 @pytest.fixture
 def helper(tmp_path, monkeypatch):
-    local = module('synthetic_local_restore', 'local_restore_excel.py')
+    local = module('synthetic_local_restore', 'local_restore_excel.py', installed=True)
     from privacy_data_agent import identity_store
     from privacy_data_agent.models import EntityType, MappingEntry, MappingFile
     mapping = tmp_path / 'ids/mapping.local.json'
