@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+import re
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -7,10 +9,10 @@ import pandas as pd
 from docx import Document
 
 from privacy_data_agent.anonymizer import AnonymizerState
-from privacy_data_agent.models import MappingFile
+from privacy_data_agent.identifiers import TOKEN
+from privacy_data_agent.models import EntityType, MappingFile
+from privacy_data_agent.ooxml_text import W, paragraph_text, paragraphs, substitute, xml_parts
 from privacy_data_agent.text_anonymizer import (
-    LABELED_CHINESE_NAME_RE,  # 单独导入：_find_entity_in_span(下方)也直接用它，
-                               # 不只是 register/replace_entities_in_text 内部用
     register_entities_in_text,
     replace_entities_in_text,
 )
@@ -68,28 +70,25 @@ def _extract_page_text_multi(page) -> str:
     return "\n".join(results)
 
 
-def _find_entity_in_span(span_text: str, token_by_original: dict[str, str]) -> str | None:
-    """Check if span_text (or a cleaned variant) matches a known entity."""
-    if span_text in token_by_original:
-        return span_text
-    # Also try LABELED_CHINESE_NAME_RE to extract name from "姓名：张三"
-    for match in LABELED_CHINESE_NAME_RE.finditer(span_text):
-        name = match.group(1)
-        if name in token_by_original:
-            return name
-    return None
+_REUSABLE_SEED_KINDS = {EntityType.EMPLOYEE, EntityType.CUSTOMER, EntityType.DEPARTMENT, EntityType.PHONE,
+                        EntityType.EMAIL, EntityType.ID_NUMBER, EntityType.BANK_ACCOUNT}
 
 
-def _locate_entity_chars(
-    span_chars: list[tuple[str, object]],
-    span_text: str,
-    original: str,
-) -> list[tuple[str, object]]:
-    """Find the character subset in span_chars that corresponds to original text."""
-    pos = span_text.find(original)
-    if pos < 0:
-        return []
-    return span_chars[pos : pos + len(original)]
+def _known_tokens(state: AnonymizerState) -> dict[str, str]:
+    """Originals to replace, longest first. Old salaries, short numbers and single characters from a
+    historical mapping must not rewrite unrelated text."""
+    known = {}
+    for entry in state.entries:
+        current = (entry.entity_type, entry.original, entry.identity_key) in state.current_entry_keys
+        if current or (entry.entity_type in _REUSABLE_SEED_KINDS and len(entry.original) >= 2
+                       and not (entry.original.isdigit() and len(entry.original) < 8)):
+            known[entry.original] = entry.token
+    return dict(sorted(known.items(), key=lambda item: -len(item[0])))
+
+
+def _known_pattern(known: dict[str, str]) -> re.Pattern[str] | None:
+    # Existing tokens are matched first so that nothing inside them is ever replaced.
+    return re.compile("|".join([TOKEN.pattern, *map(re.escape, known)])) if known else None
 
 
 def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None = None) -> DocumentAnonymizeResult:
@@ -97,6 +96,13 @@ def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None
 
     state = AnonymizerState(seed_mapping=seed_mapping)
     doc = fitz.open(stream=content, filetype="pdf")
+    if doc.needs_pass:
+        raise ValueError("PDF 已加密，请先在本机解除密码后重试。")
+    # Form fields and annotations are separate objects; turn them into page text so they are masked too.
+    doc.bake(annots=True, widgets=True)
+    for number, page in enumerate(doc, 1):
+        if page.get_images(full=True) and not page.get_text().strip():
+            raise ValueError(f"PDF 第 {number} 页是扫描图片，无法在原版式上脱敏；请改用“Word/PDF 局部脱敏”（本地 OCR，输出匿名文本）。")
 
     # Pass 1: register all entities across all pages using multi-method extraction
     for page in doc:
@@ -104,88 +110,24 @@ def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None
         if text:
             register_entities_in_text(text, state)
 
-    # Build lookup: token by original text
-    token_by_original: dict[str, str] = {}
-    for entry in state.entries:
-        token_by_original[entry.original] = entry.token
+    known = _known_tokens(state)
+    pattern = _known_pattern(known)
 
-    # Pass 2: position-driven redaction. Use direct text matching:
-    # for each span, check if its text (exact or cleaned) matches
-    # a known entity from Pass 1. Also check line-level for
-    # entities that span across multiple spans.
+    # Pass 2: locate every occurrence on every line and redact it by position.
     redactions_by_page: dict[int, list[tuple[fitz.Rect, str]]] = {}
-    _redacted: set[tuple[int, float, float, float, float]] = set()
-
     for page_index, page in enumerate(doc):
-        try:
-            raw = page.get_text("rawdict")
-        except Exception:
-            continue
-
-        for block in raw.get("blocks", []):
-            if block.get("type") != 0:
-                continue
+        for block in page.get_text("rawdict").get("blocks", []) if pattern else []:
             for line in block.get("lines", []):
-                # --- Span-level: direct text lookup ---
-                for span in line.get("spans", []):
-                    span_chars = []
-                    for char in span.get("chars", []):
-                        c = char.get("c", "")
-                        bbox = char.get("bbox")
-                        if c and bbox:
-                            span_chars.append((c, fitz.Rect(bbox)))
-                    if not span_chars:
+                chars = [(char["c"], fitz.Rect(char["bbox"]))
+                         for span in line.get("spans", []) for char in span.get("chars", []) if char.get("c")]
+                for match in pattern.finditer("".join(c for c, _ in chars)):
+                    if match.group() not in known:
                         continue
-
-                    span_text = "".join(c for c, _ in span_chars)
-                    original = _find_entity_in_span(span_text, token_by_original)
-                    if original is None:
-                        continue
-
-                    token = token_by_original[original]
-                    entity_chars = _locate_entity_chars(span_chars, span_text, original)
-                    if not entity_chars:
-                        continue
-                    x0 = min(bbox.x0 for _, bbox in entity_chars)
-                    y0 = min(bbox.y0 for _, bbox in entity_chars)
-                    x1 = max(bbox.x1 for _, bbox in entity_chars)
-                    y1 = max(bbox.y1 for _, bbox in entity_chars)
-                    _key = (page_index, x0, y0, x1, y1)
-                    if _key in _redacted:
-                        continue
-                    _redacted.add(_key)
-                    redact_rect = fitz.Rect(x0, y0 - 1, x1, y1 + 1)
-                    redactions_by_page.setdefault(page_index, []).append((redact_rect, token))
-                    page.add_redact_annot(redact_rect, fill=(1, 1, 1))
-
-                # --- Line-level: for entities spanning multiple spans ---
-                line_chars = []
-                for span in line.get("spans", []):
-                    for char in span.get("chars", []):
-                        c = char.get("c", "")
-                        bbox = char.get("bbox")
-                        if c and bbox:
-                            line_chars.append((c, fitz.Rect(bbox)))
-                if not line_chars:
-                    continue
-
-                line_text = "".join(c for c, _ in line_chars)
-                for orig_text, token in token_by_original.items():
-                    pos = line_text.find(orig_text)
-                    if pos < 0:
-                        continue
-                    entity_chars = line_chars[pos:pos + len(orig_text)]
-                    x0 = min(bbox.x0 for _, bbox in entity_chars)
-                    y0 = min(bbox.y0 for _, bbox in entity_chars)
-                    x1 = max(bbox.x1 for _, bbox in entity_chars)
-                    y1 = max(bbox.y1 for _, bbox in entity_chars)
-                    _key = (page_index, x0, y0, x1, y1)
-                    if _key in _redacted:
-                        continue
-                    _redacted.add(_key)
-                    redact_rect = fitz.Rect(x0, y0 - 1, x1, y1 + 1)
-                    redactions_by_page.setdefault(page_index, []).append((redact_rect, token))
-                    page.add_redact_annot(redact_rect, fill=(1, 1, 1))
+                    boxes = [box for _, box in chars[match.start():match.end()]]
+                    rect = fitz.Rect(min(b.x0 for b in boxes), min(b.y0 for b in boxes) - 1,
+                                     max(b.x1 for b in boxes), max(b.y1 for b in boxes) + 1)
+                    redactions_by_page.setdefault(page_index, []).append((rect, known[match.group()]))
+                    page.add_redact_annot(rect, fill=(1, 1, 1))
 
     # Pass 3: apply redactions and insert replacement tokens
     for page_index, redactions in redactions_by_page.items():
@@ -203,6 +145,24 @@ def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None
                 color=(0, 0, 0), align=0,
             )
 
+    replace = (lambda text: pattern.sub(lambda m: known.get(m.group(), m.group()), text)) if pattern else (lambda text: text)
+    for page_index, page in enumerate(doc):
+        for link in page.get_links():
+            uri = link.get("uri") or ""
+            if uri.lower().startswith(("mailto:", "tel:")) or replace(uri) != uri:
+                page.delete_link(link)
+        # Exporting a half-masked file as "anonymized" is worse than failing.
+        remaining = page.get_text()
+        if pattern and any(match.group() in known for match in pattern.finditer(remaining)):
+            raise ValueError(f"PDF 第 {page_index + 1} 页仍有未能清除的敏感内容，已停止导出；请改用“Word/PDF 局部脱敏”。")
+    toc = doc.get_toc()
+    if toc:
+        doc.set_toc([[level, replace(title), number] for level, title, number, *_ in toc])
+    for name in doc.embfile_names():
+        doc.embfile_del(name)
+    doc.set_metadata({})
+    doc.del_xml_metadata()
+
     return DocumentAnonymizeResult(
         workbook_bytes=doc.tobytes(garbage=4, deflate=True),
         mapping=state.to_mapping_file(),
@@ -213,31 +173,39 @@ def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None
 def anonymize_docx_bytes(content: bytes, seed_mapping: MappingFile | None = None) -> DocumentAnonymizeResult:
     state = AnonymizerState(seed_mapping=seed_mapping)
     doc = Document(BytesIO(content))
+    parts = list(xml_parts(doc.part.package))
 
-    # Build a flat list of every paragraph-like element and its runs
-    para_runs: list[list[object]] = []
-    for para in doc.paragraphs:
-        para_runs.append(list(para.runs))
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for para in cell.paragraphs:
-                    para_runs.append(list(para.runs))
+    # Pass 1: register entities from every paragraph, wherever it lives.
+    for _, root, _ in parts:
+        for pieces in paragraphs(root):
+            text = TOKEN.sub(lambda match: " " * len(match.group()), paragraph_text(pieces))
+            if text.strip():
+                register_entities_in_text(text, state)
 
-    # Pass 1: register entities from full paragraph text
-    for runs in para_runs:
-        full_text = "".join(run.text or "" for run in runs)
-        if full_text.strip():
-            register_entities_in_text(full_text, state)
-
-    # Build token lookup
-    token_by_original: dict[str, str] = {}
-    for entry in state.entries:
-        token_by_original[entry.original] = entry.token
-
-    # Pass 2: replace entities in individual runs
-    for runs in para_runs:
-        _replace_in_runs(runs, token_by_original)
+    # Pass 2: replace them across runs, longest original first.
+    known = _known_tokens(state)
+    pattern = _known_pattern(known)
+    replace = lambda text: known.get(text, text)
+    for part, root, save in parts:
+        if pattern:
+            substitute(root, pattern, replace)
+        for node in root.iter():  # reviewers' names on comments and tracked changes
+            for attribute in ("author", "initials"):
+                if node.get(W + attribute):
+                    node.set(W + attribute, "匿名")
+        save()
+    for part in doc.part.package.iter_parts():
+        for relation in part.rels.values():
+            if relation.is_external:
+                target = relation._target
+                masked = pattern.sub(lambda match: replace(match.group()), target) if pattern else target
+                relation._target = "about:blank" if target.lower().startswith(("mailto:", "tel:")) else masked
+    properties = doc.core_properties
+    for field in ("author", "last_modified_by"):
+        setattr(properties, field, "")
+    for field in ("title", "subject", "keywords", "comments", "category"):
+        if pattern:
+            setattr(properties, field, pattern.sub(lambda match: replace(match.group()), getattr(properties, field))[:255])
 
     buf = BytesIO()
     doc.save(buf)
@@ -246,25 +214,6 @@ def anonymize_docx_bytes(content: bytes, seed_mapping: MappingFile | None = None
         mapping=state.to_mapping_file(),
         row_count=len(state.entries),
     )
-
-
-def _replace_in_runs(runs: list[object], token_by_original: dict[str, str]) -> None:
-    """Replace known entity text with tokens across a paragraph's runs.
-
-    Works on the paragraph-level full text first (so entities split across
-    runs like "AI" + "数据部" are caught), then writes the result back
-    into the first run, preserving the paragraph content.
-    """
-    if not runs or not token_by_original:
-        return
-
-    full_text = "".join(run.text or "" for run in runs)
-    for orig_text, token in token_by_original.items():
-        full_text = full_text.replace(orig_text, token)
-
-    runs[0].text = full_text
-    for run in runs[1:]:
-        run.text = ""
 
 
 def anonymize_pdf_bytes(content: bytes, seed_mapping: MappingFile | None = None) -> DocumentAnonymizeResult:

@@ -24,7 +24,7 @@ import zipfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
-ENGINE = ROOT / 'runtime' / 'v1.15.9'
+ENGINE = ROOT / 'runtime' / 'v1.16.0'
 sys.path.insert(0, str(ENGINE / 'src'))
 if str(ROOT) not in sys.path: sys.path.insert(1, str(ROOT))
 import pii_identifiers
@@ -37,7 +37,7 @@ UnifiedIdentityStore = importlib.reload(identity_store).UnifiedIdentityStore
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.person_identity import is_identity_placeholder
 
-VERSION = '1.15.9'
+VERSION = '1.16.0'
 DEFAULT_STATE = Path.home() / '.local' / 'share' / 'ai-file-privacy'
 PYTHON = sys.executable
 NODE = shutil.which('node') or '/opt/homebrew/bin/node'

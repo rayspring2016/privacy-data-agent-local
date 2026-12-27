@@ -30,7 +30,7 @@ def table(tmp_path, name, rows, rules=None):
     path = tmp_path / name
     with path.open('w', encoding='utf-8-sig', newline='') as stream:
         csv.writer(stream).writerows(rows)
-    result = safe.prepare(path, tmp_path / 'state', None, column_rules=rules)
+    result = safe.prepare(path, tmp_path / 'state', {'salary': 'mask'}, column_rules=rules)
     return list(csv.reader(Path(result['prepared_files'][0]).open(encoding='utf-8-sig', newline=''))), result
 
 

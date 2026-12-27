@@ -37,6 +37,9 @@ SALARY_GROUPS: dict[SalaryGroup, tuple[str, ...]] = {
         "年薪",
         "月薪",
         "日薪",
+        "时薪",
+        "薪水",
+        "年包",
         "报酬",
         "salary",
         "wage",
@@ -87,7 +90,7 @@ _ALL_SALARY_KEYWORDS: tuple[str, ...] = tuple(
 ID_NUMBER_RE = re.compile(r"^\d{17}[\dXx]$")
 PHONE_RE = re.compile(r"^(?:\+?86[- ]?)?1[3-9]\d{9}$")
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
-LICENSE_PLATE_RE = re.compile(r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉贵粤青藏川宁琼使领][A-Z][A-Z0-9]{5}$")
+LICENSE_PLATE_RE = re.compile(r"^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉贵粤青藏川宁琼使领][A-Z][A-Z0-9]{5,6}$")
 # Employee / work number with letter prefix (e.g. EMP0012, A12345).
 EMPLOYEE_ID_RE = re.compile(r"^[A-Za-z]{1,3}\d{4,10}$")
 # Pure-digit employee ID (e.g. 001234, 1234567) — only detected in EMPLOYEE_ID column context.
@@ -361,8 +364,45 @@ EMPLOYEE_EMAIL_HEADERS = frozenset({
 })
 
 
+# 私密文本列：住址、生日、社交账号、家属和别名。沿用 CUSTOMER 类型（与文档脱敏一致），
+# 不新增枚举，保证升级后写入的映射仍可被旧版读取。
+_PRIVATE_COLUMN_RE = re.compile(
+    r"(?:住址|(?<!ip)(?<!mac)(?<!网络)(?<!网站)(?<!链接)地址|籍贯|户籍|户口所在地"
+    r"|出生日期|出生年月日?|出生时间|生日"
+    r"|微信|微信号|微信账号|wechat|qq|qq号码?"
+    r"|曾用名|花名|昵称|别名|英文名|配偶|配偶姓名|子女姓名|父亲|母亲|父母姓名)$"
+)
+_PHONE_COLUMN_RE = re.compile(r"(?:手机|手机号码?|电话|电话号码?|联系方式|固话|座机|telephone|(?<![a-z])tel)$")
+_ID_COLUMN_RE = re.compile(r"护照(?:号码?)?$|通行证(?:号码?)?$|居住证(?:号码?)?$|(?:社保|公积金)(?:账|帐)号$")
+_BANK_COLUMN_RE = re.compile(r"(?:银行|开户|收款|打款|工资).{0,4}(?:账号|帐号|账户|帐户)$")
+_SALARY_SUFFIX_RE = re.compile(r"(?:工资|薪资|薪酬|年薪|月薪|日薪|时薪|薪水)$")
+
+
+def _bare_header(normalized: str) -> str:
+    return re.sub(r"[（(][^（）()]*[)）]|[\s\d:：*_]+", "", normalized)
+
+
+def is_private_text_column(column_name: str) -> bool:
+    return _PRIVATE_COLUMN_RE.search(_bare_header(_normalize_column_name(column_name))) is not None
+
+
+def _is_salary_suffix(normalized: str) -> bool:
+    bare = _bare_header(normalized)
+    return (_SALARY_SUFFIX_RE.search(bare) is not None
+            and not any(term in bare for term in (*NON_SALARY_COLUMNS, "人均", "平均")))
+
+
 def detect_column_entity_type(column_name: str) -> EntityType | None:
     normalized = _normalize_column_name(column_name)
+    bare = _bare_header(normalized)
+    if _PHONE_COLUMN_RE.search(bare):
+        return EntityType.PHONE
+    if _ID_COLUMN_RE.search(bare):
+        return EntityType.ID_NUMBER
+    if _BANK_COLUMN_RE.search(bare):
+        return EntityType.BANK_ACCOUNT
+    if _PRIVATE_COLUMN_RE.search(bare) and not normalized.endswith("邮箱地址"):
+        return EntityType.CUSTOMER
     if (any(term in normalized for term in ("卡号", "银行账号", "银行帐号", "收款账号", "收款帐号", "工资账号", "工资帐号"))
             or normalized.startswith(("账号", "帐号"))
             or normalized in {"bank_account", "bank_account_number", "bank_card"}):
@@ -414,7 +454,8 @@ def detect_column_entity_type(column_name: str) -> EntityType | None:
                     return entity_type
                 else:
                     return entity_type
-    return None
+    # “期望薪资”“税前月薪”：短词规则只看列名开头，这里补上以薪资词结尾的列。
+    return EntityType.SALARY if _is_salary_suffix(normalized) else None
 
 
 def resolve_salary_group(column_name: str) -> SalaryGroup | None:
@@ -439,7 +480,7 @@ def resolve_salary_group(column_name: str) -> SalaryGroup | None:
                 if len(cleaned) > len(keyword_lower) * 4:
                     continue
             return group
-    return None
+    return SalaryGroup.PERSONAL_COMP if _is_salary_suffix(normalized) else None
 
 
 def detect_high_confidence_cell_entity_type(value: object) -> EntityType | None:
@@ -461,7 +502,8 @@ def detect_high_confidence_cell_entity_type(value: object) -> EntityType | None:
 
 
 def _normalize_column_name(column_name: str) -> str:
-    return column_name.strip().lower()
+    """“姓 名”、换行的“联系\\n电话”与正常写法等价。"""
+    return re.sub(r"(?<=[一-龥])\s+(?=[一-龥])", "", str(column_name)).strip().lower()
 
 
 def _looks_like_person_column(normalized_column_name: str) -> bool:
@@ -473,6 +515,25 @@ def _looks_like_person_column(normalized_column_name: str) -> bool:
     } or normalized_column_name.endswith(("销售经理", "区域经理")):
         return True
     return re.search(r"人(?:\s*\d+)?$", normalized_column_name) is not None
+
+
+def detect_table_header_row(raw_rows: list[list[str]]) -> int:
+    """CSV 与 Excel 共用：在前若干行中找字段行，避免标题/说明行被当作表头。"""
+    from privacy_data_agent.person_identity import PRIMARY_NAME_HEADERS
+
+    # Group titles may contain many entity keywords; prefer an actual identity header.
+    for index, values in enumerate(raw_rows, 1):
+        normalized = {_normalize_column_name(value) for value in values}
+        if normalized & EMPLOYEE_ID_HEADERS and normalized & (PRIMARY_NAME_HEADERS | EMPLOYEE_EMAIL_HEADERS):
+            return index
+    candidates = [(sum(bool(detect_column_entity_type(value)) for value in values), index)
+                  for index, values in enumerate(raw_rows, 1)
+                  if sum(bool(value.strip()) for value in values) >= 2]
+    if candidates:
+        hits, index = max(candidates, key=lambda item: item[0])
+        if hits >= 2:
+            return index
+    return detect_header_row(raw_rows)
 
 
 def detect_header_row(raw_rows: list[list[str]]) -> int:
@@ -873,6 +934,8 @@ def preserve_analysis_number(value, column_name: str) -> bool:
     """Keep calculation inputs while continuing to mask numeric identifiers."""
     name = column_name.strip().lower()
     kind = detect_column_entity_type(column_name)
+    if is_private_text_column(column_name):
+        return False
     if kind in {EntityType.BANK_ACCOUNT, EntityType.EMPLOYEE_ID, EntityType.ID_NUMBER, EntityType.PHONE, EntityType.EMAIL, EntityType.LICENSE_PLATE}:
         return False
     if name in {"姓名", "员工姓名", "人员姓名", "销售姓名", "员工", "销售", "employee_name", "name",

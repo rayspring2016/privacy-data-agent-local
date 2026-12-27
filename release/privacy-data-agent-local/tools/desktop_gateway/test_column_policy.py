@@ -53,7 +53,7 @@ def make_csv(tmp_path, rows=ROWS, name='synthetic.csv'):
 
 def run(path, tmp_path, rules=None, **kw):
     state = tmp_path / 'state'
-    result = safe.prepare(path, state, None, column_rules=rules, **kw)
+    result = safe.prepare(path, state, {'salary': 'mask'}, column_rules=rules, **kw)
     out = Path(result['prepared_files'][0])
     table = list(csv.reader(out.open(encoding='utf-8-sig', newline='')))
     return result, table, state

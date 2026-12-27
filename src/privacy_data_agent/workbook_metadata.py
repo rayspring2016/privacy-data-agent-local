@@ -55,3 +55,36 @@ def replace_workbook_metadata(book, replace, replace_chart=None, replace_referen
                     cell.comment.text = replace(cell.comment.text)
                     if cell.comment.author:
                         cell.comment.author = replace(cell.comment.author)
+
+
+def replace_sheet_lists(sheet, replace, replace_value):
+    """Links, drop-down lists, saved filters and table column names keep their own copies of cell text."""
+    for row in sheet:
+        for cell in row:
+            if cell.hyperlink:
+                for field in ('target', 'display', 'tooltip'):
+                    value = getattr(cell.hyperlink, field)
+                    if value:
+                        setattr(cell.hyperlink, field, replace(value))
+    for rule in sheet.data_validations.dataValidation:
+        for field in ('formula1', 'formula2'):
+            value = getattr(rule, field)
+            if isinstance(value, str) and len(value) > 1 and value[0] == value[-1] == '"':
+                setattr(rule, field, '"' + ','.join(replace_value(item) for item in value[1:-1].split(',')) + '"')
+        for field in ('prompt', 'error', 'promptTitle', 'errorTitle'):
+            value = getattr(rule, field)
+            if value:
+                setattr(rule, field, replace(value))
+    filters = list(sheet.auto_filter.filterColumn)
+    for table in sheet.tables.values():
+        if table.autoFilter:
+            filters += table.autoFilter.filterColumn
+        for column in table.tableColumns:  # must keep matching the header cells
+            column.name = replace(column.name)
+    for column in filters:
+        if column.filters:
+            column.filters.filter = [replace_value(value) for value in column.filters.filter]
+        if column.customFilters:
+            for item in column.customFilters.customFilter:
+                if isinstance(item.val, str):
+                    item.val = replace_value(item.val)

@@ -79,6 +79,9 @@ def anonymize(
     # 不支持——见 TODOS.md），这四个开关对这两种格式从不生效。与其让用户以为
     # 开关生效了、实际静默无效，不如在这里直接拒绝，把静默无效变成明确报错。
     suffix = input_path.suffix.lower()
+    if suffix == ".pdf":
+        typer.echo("anonymize 不支持 PDF。请使用 prepare-document 生成匿名文本，或在网页中处理。")
+        raise typer.Exit(code=1)
     if consistent_ids and suffix in (".docx", ".pdf") and input_path.is_file():
         typer.echo("统一人员编号需要结构化表格，DOCX/PDF 请使用新编号模式。")
         raise typer.Exit(code=1)
@@ -205,11 +208,15 @@ def restore(
     mapping_path: Path = typer.Option(..., "--mapping", "-m", exists=True, readable=True),
     output_path: Path = typer.Option(Path("runs/local/report.restored.md"), "--output", "-o"),
 ) -> None:
-    artifacts = restore_report_file(
-        report_path=report_path,
-        mapping_path=mapping_path,
-        output_path=output_path,
-    )
+    try:
+        artifacts = restore_report_file(
+            report_path=report_path,
+            mapping_path=mapping_path,
+            output_path=output_path,
+        )
+    except (ValueError, OSError) as exc:
+        typer.echo(str(exc))
+        raise typer.Exit(code=1) from exc
     typer.echo(f"Restored report: {artifacts.restored_report_path}")
 
 

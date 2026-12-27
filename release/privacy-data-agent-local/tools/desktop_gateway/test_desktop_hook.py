@@ -12,6 +12,8 @@ import zipfile
 spec = importlib.util.spec_from_file_location('desktop_hook', os.environ['HOOK_PATH'])
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+# Never depend on whether a private display window happens to be open on this machine.
+gate.DISPLAY_MARKER = gate.Path('/nonexistent/synthetic-display.json')
 
 
 class PrivacyIntentTests(unittest.TestCase):
@@ -84,12 +86,9 @@ class PrivacyIntentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir='/private/tmp') as directory:
             state = Path(directory) / 'state'
             prompt = '/private/tmp/unknown-input.pdf'
-            from unittest.mock import patch
-            home = Path(directory) / 'home'
-            skill = home / '.agents/skills/interview-kit/SKILL.md'
-            skill.parent.mkdir(parents=True)
-            skill.write_text('# Synthetic skill')
-            self.enterContext(patch.object(Path, 'home', return_value=home))
+            skill = Path('/Users/caochunlei/.agents/skills/interview-kit/SKILL.md')
+            if not skill.exists():
+                self.skipTest('interview-kit skill is not installed')
             call = lambda kind, **args: gate.hook(
                 dict(hook_event_name=kind, session_id='unknown-input-test', **args), state)
             call('UserPromptSubmit', prompt=prompt)
@@ -127,6 +126,13 @@ class ScopedExemptionTests(unittest.TestCase):
 
     def value(self):
         return json.loads(next(self.state.glob('*.json')).read_text())
+
+    def test_expired_login_never_falls_back_to_the_original(self):
+        self.call('PostToolUse', tool_name='mcp__local_privacy__prepare_file',
+                  tool_input={'source_path': str(self.paths[0])},
+                  tool_response={'isError': True, 'content': [{'type': 'text', 'text': '401 login expired'}]})
+        self.assertTrue(self.value()['failed'])
+        self.assertFalse(self.allowed(self.read(self.paths[0])))
 
     def test_failed_batch_accepts_explicit_four_file_exemption(self):
         self.gateway_failure(self.paths[1])

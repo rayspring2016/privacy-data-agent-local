@@ -8,11 +8,13 @@
 k-匿名保护：分组人数低于 min_group_size 时，该分组的 sum/mean 一律拒绝
 输出（哪怕只差一步），因为小分组的汇总数约等于个人工资，聚合形同虚设。
 count 本身不受阈值限制——部门人数通常不算敏感信息，且是判断"数据可信吗"
-的必要上下文。
+的必要上下文。阈值按每一列“有有效金额的人数”判断：3 人的部门若只有 1 人
+有工资记录，总额就是这个人的工资，必须拒绝输出。
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -41,6 +43,17 @@ def _salary_columns_for_groups(columns: list[str], salary_groups: list[SalaryGro
     return matched
 
 
+def _amounts(column: pd.Series) -> pd.Series:
+    """金额转数字，兼容千分位和货币符号；无法识别时报错，不静默当成 0。"""
+    text = column.map(lambda value: re.sub(r"[,，\s￥¥$元]", "", value) if isinstance(value, str) else value)
+    text = text.map(lambda value: None if value in ("", "-", "--", "/", "—", "无") else value)
+    numbers = pd.to_numeric(text, errors="coerce")
+    invalid = int((numbers.isna() & text.notna()).sum())
+    if invalid:
+        raise ValueError(f"列“{column.name}”有 {invalid} 个值无法识别为金额，请在源文件中修正后重试。")
+    return numbers
+
+
 def aggregate_dataframe(
     df: pd.DataFrame,
     group_by: list[str],
@@ -57,24 +70,26 @@ def aggregate_dataframe(
             f"源文件里没有找到属于 {[g.value for g in salary_groups]} 组的薪资列"
         )
 
-    numeric = df[salary_columns].apply(pd.to_numeric, errors="coerce")
+    numeric = df[salary_columns].apply(_amounts)
     working = pd.concat([df[group_by], numeric], axis=1)
 
     grouped = working.groupby(group_by, dropna=False)
     counts = grouped.size().rename("样本人数")
+    valid_counts = grouped[salary_columns].count().reset_index(drop=True)
     sums = grouped[salary_columns].sum().add_suffix("_总额")
     means = grouped[salary_columns].mean().add_suffix("_均值")
 
     result = pd.concat([counts, sums, means], axis=1).reset_index()
 
-    suppressed_mask = result["样本人数"] < min_group_size
-    suppressed_group_count = int(suppressed_mask.sum())
+    suppressed = valid_counts < min_group_size
+    suppressed_group_count = int(suppressed.any(axis=1).sum())
     value_columns = [c for c in result.columns if c.endswith("_总额") or c.endswith("_均值")]
     label = SUPPRESSED_LABEL.format(min_group_size=min_group_size)
     # 聚合列原本是数字 dtype，塞入拒绝提示字符串前先转 object，否则新版 pandas
     # 会因为类型不兼容直接报 TypeError（而不是静默转换）
     result[value_columns] = result[value_columns].astype(object)
-    result.loc[suppressed_mask, value_columns] = label
+    for column in salary_columns:
+        result.loc[suppressed[column].to_numpy(), [f"{column}_总额", f"{column}_均值"]] = label
 
     return AggregateResult(dataframe=result, suppressed_group_count=suppressed_group_count)
 

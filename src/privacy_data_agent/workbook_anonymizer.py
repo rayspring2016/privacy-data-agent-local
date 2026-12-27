@@ -20,19 +20,20 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from privacy_data_agent.workbook_identifiers import linked_identifier_cells
 from privacy_data_agent.external_snapshots import freeze_external_attributes, localize_external_lookups
-from privacy_data_agent.workbook_metadata import replace_workbook_metadata
+from privacy_data_agent.workbook_metadata import replace_sheet_lists, replace_workbook_metadata
 from privacy_data_agent.workbook_names import (
     capture_sheet_selectors, is_local_sheet_reference, remap_sheet_selectors,
     rename_formula, rename_reference, rename_xlsx_sheets,
 )
-from privacy_data_agent.anonymizer import AnonymizerState
+from privacy_data_agent.anonymizer import AnonymizerState, cell_text
+from privacy_data_agent.free_text import mask_cell_text
 from privacy_data_agent.detectors import (
     EMPLOYEE_EMAIL_HEADERS,
     EMPLOYEE_ID_HEADERS,
     SalaryGroup,
     detect_column_entity_type,
     detect_high_confidence_cell_entity_type,
-    detect_header_row,
+    detect_table_header_row,
     detect_optional_column_entity_type,
     detect_weak_person_column,
     detect_label_value_layout,
@@ -457,7 +458,7 @@ def anonymize_xlsx_bytes(
                 if label_cell.value is None or value_cell.value is None:
                     continue
                 label_text = str(label_cell.value).strip()
-                value_text = str(value_cell.value).strip()
+                value_text = cell_text(value_cell.value)
                 if not label_text or not value_text:
                     continue
                 if preserve_calculations and preserve_analysis_number(value_cell.value, label_text):
@@ -500,7 +501,7 @@ def anonymize_xlsx_bytes(
                 for cell in row:
                     if cell.value is None or cell.data_type == "f":
                         continue
-                    text = str(cell.value).strip()
+                    text = cell_text(cell.value)
                     if not text:
                         continue
                     pivot_headers = next(
@@ -722,6 +723,11 @@ def anonymize_xlsx_bytes(
                     literal = token.value[1:-1].replace('""', '"')
                     if is_local_sheet_reference(literal, workbook.sheetnames):
                         continue
+                    identifiers = {token for kind, token in bindings.get(literal.strip(), ())
+                                   if kind in {EntityType.PHONE, EntityType.ID_NUMBER, EntityType.BANK_ACCOUNT}}
+                    if len(identifiers) == 1:  # digits only, but an identifier rather than an amount
+                        token.value = '"' + next(iter(identifiers)) + '"'
+                        continue
                     if preserve_analysis_number(literal, "金额"):
                         continue
                     if literal.strip() in bindings:
@@ -735,6 +741,16 @@ def anonymize_xlsx_bytes(
                 original_formulas[sheet.title][address] = formula.render()
                 if not preserve_calculations:
                     sheet[address] = formula.render()
+
+    # Lists and filters only need a masked label, so any token of that original will do.
+    known_tokens = {}
+    for entry in state.entries:
+        if (entry.entity_type, entry.original, entry.identity_key) in state.current_entry_keys and len(entry.original) >= 2:
+            known_tokens.setdefault(entry.original, entry.token)
+    _mask_residual_text(
+        workbook, state, known_tokens, header_row, salary=anonymize_salary and not keep_salary_groups and not preserve_calculations,
+        preserve_calculations=preserve_calculations,
+    )
 
     if not preserve_calculations:
         for sheet in workbook:
@@ -758,6 +774,46 @@ def anonymize_xlsx_bytes(
         row_count=row_count,
         preview_dataframe=_workbook_preview_dataframe(workbook_bytes, header_row=resolved_header_row, data_only=preserve_calculations),
     )
+
+
+def _mask_residual_text(workbook, state, known, header_row, salary, preserve_calculations) -> None:
+    """Final pass over text the column rules never see: remarks, titles, comments, links, lists, filters."""
+    def strict(text):
+        return mask_cell_text(text, state, deep=False) if isinstance(text, str) else text
+
+    def value_or_known(text):
+        return known.get(text.strip(), strict(text)) if isinstance(text, str) else text
+
+    for sheet in workbook.worksheets:
+        first_header = header_row or _detect_xlsx_header_row(sheet)
+        headers = _header_by_column(sheet, first_header)
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.data_type != "f":
+                    if not (preserve_calculations and preserve_analysis_number(cell.value, headers.get(cell.column, ""))):
+                        is_header = cell.row == first_header
+                        masked = mask_cell_text(cell.value, state, deep=not is_header, salary=salary and not is_header)
+                        if masked != cell.value:
+                            cell.value = masked
+                            if cell.data_type == "f":
+                                cell.data_type = "s"
+                if cell.comment:
+                    cell.comment.text = mask_cell_text(cell.comment.text, state, salary=salary)
+                    cell.comment.author = strict(cell.comment.author)
+        for header in (sheet.oddHeader, sheet.evenHeader, sheet.firstHeader,
+                       sheet.oddFooter, sheet.evenFooter, sheet.firstFooter):
+            for part in (header.left, header.center, header.right):
+                if part.text:
+                    part.text = mask_cell_text(part.text, state)
+        replace_sheet_lists(sheet, strict, value_or_known)
+    properties = workbook.properties
+    for field in ("title", "subject", "description", "keywords", "category"):
+        setattr(properties, field, strict(getattr(properties, field)))
+    # Author names identify whoever prepared the file and are never needed for analysis.
+    for field in ("creator", "lastModifiedBy"):
+        value = getattr(properties, field)
+        if value and value != "openpyxl" and not value.startswith("PDA_"):
+            setattr(properties, field, None)
 
 
 def anonymize_xlsx_file(
@@ -797,19 +853,7 @@ def _detect_xlsx_header_row(worksheet) -> int:
     raw_rows: list[list[str]] = []
     for row in worksheet.iter_rows(min_row=1, max_row=min(50, worksheet.max_row), values_only=True):
         raw_rows.append([str(c) if c is not None else "" for c in row])
-    # Group titles may contain many entity keywords; prefer an actual identity header.
-    for index, values in enumerate(raw_rows, 1):
-        normalized = {value.strip().lower() for value in values}
-        if normalized & EMPLOYEE_ID_HEADERS and normalized & (PRIMARY_NAME_HEADERS | EMPLOYEE_EMAIL_HEADERS):
-            return index
-    candidates = [(sum(bool(detect_column_entity_type(value)) for value in values), index)
-                  for index, values in enumerate(raw_rows, 1)
-                  if sum(bool(value.strip()) for value in values) >= 2]
-    if candidates:
-        hits, index = max(candidates, key=lambda item: item[0])
-        if hits >= 2:
-            return index
-    return detect_header_row(raw_rows)
+    return detect_table_header_row(raw_rows)
 
 
 def _header_by_column(worksheet, header_row: int = 1) -> dict[int, str]:

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import codecs
+import csv
 import json
+from io import StringIO
+from itertools import islice
 from pathlib import Path
 from uuid import uuid4
 
 import pandas as pd
 
 from privacy_data_agent.anonymizer import anonymize_dataframe
-from privacy_data_agent.detectors import detect_header_row
+from privacy_data_agent.detectors import detect_table_header_row
 from privacy_data_agent.llm_client import ModelProvider
 from privacy_data_agent.mapping_store import save_mapping_file
 from privacy_data_agent.models import RunArtifacts
@@ -26,33 +30,34 @@ def read_input_table(input_path: str | Path, header_row: int | None = None) -> p
     raise ValueError(f"Unsupported input file type: {path.suffix}")
 
 
-def _read_csv(path: Path, header_row: int | None) -> pd.DataFrame:
+def decode_csv_bytes(content: bytes) -> str:
+    if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return content.decode("utf-16")
+    for encoding in ("utf-8-sig", "gb18030", "big5"):
+        try:
+            return content.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("无法识别 CSV 编码，请另存为 UTF-8 后重试。")
+
+
+def read_csv_bytes(content: bytes, header_row: int | None = None) -> pd.DataFrame:
+    text = decode_csv_bytes(content)
     if header_row is None:
-        header_row = _detect_csv_header_row(path)
-    return pd.read_csv(path, header=max(0, header_row - 1), dtype=object)
+        rows = (row for row in csv.reader(StringIO(text)) if row)  # pandas also skips blank lines
+        header_row = detect_table_header_row(list(islice(rows, 50)))
+    return pd.read_csv(StringIO(text), header=max(0, header_row - 1), dtype=object)
 
 
-def _detect_csv_header_row(path: Path) -> int:
-    with open(path, encoding="utf-8-sig") as f:
-        lines = []
-        for _ in range(3):
-            line = f.readline()
-            if line:
-                lines.append(line.strip())
-    if not lines:
-        return 1
-    raw_rows = [line.split(",") for line in lines]
-    return detect_header_row(raw_rows)
+def _read_csv(path: Path, header_row: int | None) -> pd.DataFrame:
+    return read_csv_bytes(path.read_bytes(), header_row)
 
 
 def _read_excel(path: Path, header_row: int | None) -> pd.DataFrame:
     if header_row is None:
-        raw = pd.read_excel(path, header=None, nrows=3)
-        raw_rows = [
-            [str(c) if pd.notna(c) else "" for c in raw.iloc[i].tolist()]
-            for i in range(min(3, len(raw)))
-        ]
-        header_row = detect_header_row(raw_rows)
+        raw = pd.read_excel(path, header=None, nrows=50, dtype=object)
+        header_row = detect_table_header_row(
+            [["" if pd.isna(value) else str(value) for value in row] for row in raw.itertuples(index=False)])
     return pd.read_excel(path, header=max(0, header_row - 1))
 
 

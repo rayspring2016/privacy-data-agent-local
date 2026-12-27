@@ -4,6 +4,12 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.1 · engine 1.16.0
+
+Only the engine version pin changed in the gateway. `pii_identifiers.py` must be
+installed with the other gateway modules; the engine carries its own copy in
+`identifiers.py`, and `tests/test_identifiers.py` checks that both agree.
+
 ## Gateway 1.3.5 · engine 1.15.9
 
 Explicit file release also accepts natural resume wording. Later mentions of the

@@ -46,7 +46,7 @@ def read_result(result):
 
 
 def test_default_still_hides_business_context(source, tmp_path):
-    headers, row = read_result(safe.prepare(source, tmp_path / 'state'))
+    headers, row = read_result(safe.prepare(source, tmp_path / 'state', {'salary': 'mask'}))
     assert row[4] == safe.HIDDEN and row[5] == safe.HIDDEN
     assert '赵合成' not in ''.join(row) and '合成技术部' not in ''.join(row)
 

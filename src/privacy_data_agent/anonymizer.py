@@ -16,6 +16,8 @@ from privacy_data_agent.detectors import (
     looks_like_short_chinese_person_name,
     preserve_analysis_number,
 )
+from privacy_data_agent.free_text import mask_cell_text
+from privacy_data_agent.identifiers import canonical
 from privacy_data_agent.models import ANON_TOKEN_PREFIX, EntityType, MappingEntry, MappingFile
 from privacy_data_agent.person_identity import EmployeeIdentityResolver, IdentityReviewError, is_identity_placeholder
 
@@ -41,8 +43,8 @@ class AnonymizerState:
         self.review_items = []
         if seed_mapping:
             for entry in seed_mapping.entries:
-                original_key = entry.original.casefold() if entry.entity_type == EntityType.EMAIL else entry.original
-                self.token_by_key[(entry.entity_type, entry.identity_key or original_key)] = entry.token
+                key = (entry.entity_type, entry.identity_key or _lookup_key(entry.entity_type, entry.original))
+                self.token_by_key[key] = entry.token
                 self.used_tokens.add(entry.token)
 
     def token_for(self, entity_type: EntityType, original: str, identity_key: str | None = None) -> str:
@@ -51,8 +53,7 @@ class AnonymizerState:
         if (self.require_unique_people and entity_type == EntityType.EMPLOYEE
                 and identity_key is None and original not in {"合计", "小计", "总计"}):
             raise IdentityReviewError("待核验：姓名字段尚未建立唯一身份，请核对工号、邮箱及姓名列名。")
-        original_key = original.casefold() if entity_type == EntityType.EMAIL else original
-        cache_key = (entity_type, identity_key or original_key)
+        cache_key = (entity_type, identity_key or _lookup_key(entity_type, original))
         if cache_key not in self.token_by_key:
             token = _new_token(self.used_tokens, review=bool(identity_key and identity_key.startswith("unverified:")))
             self.token_by_key[cache_key] = token
@@ -69,6 +70,19 @@ class AnonymizerState:
 
     def to_mapping_file(self) -> MappingFile:
         return MappingFile(entries=self.entries, people=self.people)
+
+
+def _lookup_key(entity_type: EntityType, original: str) -> str:
+    if entity_type == EntityType.EMAIL:
+        return original.casefold()
+    return canonical(entity_type.value, original)
+
+
+def cell_text(value: object) -> str:
+    """Text of a cell; a phone or ID column with blanks arrives as floats, so 13800138000.0 is the integer."""
+    if isinstance(value, float) and value.is_integer() and abs(value) < 1e15:
+        return str(int(value))
+    return str(value).strip()
 
 
 def anonymize_dataframe(
@@ -112,7 +126,7 @@ def anonymize_dataframe(
         for row_index, value in output[column].items():
             if preserve_calculations and preserve_analysis_number(value, column_name):
                 continue
-            text = "" if pd.isna(value) else str(value).strip()
+            text = "" if pd.isna(value) else cell_text(value)
             if not text:
                 continue
             # DEPARTMENT 列按可选参数过滤
@@ -143,6 +157,17 @@ def anonymize_dataframe(
                 continue
             identity_key = person_keys.get((row_index, column_index)) if entity_type == EntityType.EMPLOYEE else None
             output.at[row_index, column] = state.token_for(entity_type, text, identity_key=identity_key)
+
+    # Residual pass over everything the column rules left readable, column names included.
+    for column in output.columns:
+        salary = anonymize_salary and not keep_salary_groups and not preserve_calculations
+        for row_index, value in output[column].items():
+            if isinstance(value, str) and not (preserve_calculations and preserve_analysis_number(value, str(column))):
+                masked = mask_cell_text(value, state, salary=salary)
+                if masked != value:
+                    output.at[row_index, column] = masked
+    output.columns = [mask_cell_text(column, state, deep=False) if isinstance(column, str) else column
+                      for column in output.columns]
 
     return AnonymizeResult(dataframe=output, mapping=state.to_mapping_file(), review_items=state.review_items)
 

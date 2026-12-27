@@ -6,6 +6,7 @@ from pydantic import BaseModel
 
 from privacy_data_agent.anonymizer import AnonymizerState
 from privacy_data_agent.detectors import detect_cell_entity_type, SURNAME_SET, _looks_like_chinese_name
+from privacy_data_agent.free_text import identifier_spans
 from privacy_data_agent.models import EntityType, MappingFile
 
 
@@ -23,7 +24,7 @@ DOCUMENT_ENTITY_PATTERNS: tuple[tuple[re.Pattern[str], EntityType], ...] = (
         EntityType.EMAIL,
     ),
     (
-        re.compile(r"(?<![A-Z0-9一-龥])[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉贵粤青藏川宁琼使领][A-Z][A-Z0-9]{5}(?![A-Z0-9])"),
+        re.compile(r"(?<![A-Z0-9一-龥])[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉贵粤青藏川宁琼使领][A-Z][A-Z0-9]{5,6}(?![A-Z0-9])"),
         EntityType.LICENSE_PLATE,
     ),
     (re.compile(r"(?<![A-Za-z0-9])[A-Za-z]{1,3}\d{4,10}(?![A-Za-z0-9])"), EntityType.EMPLOYEE_ID),
@@ -161,6 +162,7 @@ def _entity_spans(text: str) -> list[tuple[int, int, EntityType, str]]:
     for pattern, entity_type in DOCUMENT_ENTITY_PATTERNS:
         for match in pattern.finditer(text):
             candidates.append((match.start(), match.end(), entity_type, match.group(0)))
+    candidates.extend(identifier_spans(text, salary=False))
 
     stripped = text.strip()
     if stripped and stripped not in DOCUMENT_LABEL_WORDS:

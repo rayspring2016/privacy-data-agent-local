@@ -76,7 +76,7 @@ def verify(archive, files):
 
 def test_archive(archive, files):
     with tempfile.TemporaryDirectory(prefix="pda-release-") as temp:
-        home = Path(temp)
+        home = Path(temp).resolve()  # macOS spells /private/var as /var; launchers pin the real path
         root = home / PACKAGE
         with ZipFile(archive) as z:
             z.extractall(home)
@@ -93,7 +93,7 @@ def test_archive(archive, files):
         shutil.copytree(vendor, gateway / "vendor", symlinks=True)
         (gateway / "python-interpreter").write_text(sys.executable + "\n")
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "PDA_NATIVE_RECALC") if key in os.environ}
-        env.update(HOME=temp, TMPDIR=temp, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1",
+        env.update(HOME=str(home), TMPDIR=str(home), PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1",
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PDA_PYTHON=sys.executable, HOOK_PATH=str(gateway / "desktop_hook.py"))
         def run(*args):
             subprocess.run([sys.executable, "-B", *args], cwd=root, env=env, check=True)
