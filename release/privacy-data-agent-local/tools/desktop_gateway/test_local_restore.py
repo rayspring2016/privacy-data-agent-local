@@ -68,6 +68,12 @@ def test_restore_uses_engine_without_returning_identities_or_mutating_mapping(he
     assert load_workbook(source)['明细']['A2'].value == 'PDA_0123456789ABCDEF'
 
 
+def test_restore_module_uses_gateway_under_test(helper):
+    local, *_ = helper
+    assert local.ROOT == ROOT.resolve()
+    assert Path(local.safe.__file__).resolve().parent == ROOT.resolve()
+
+
 def test_changed_input_and_unmapped_tokens_do_not_publish(helper):
     local, mapping, source, job = helper
     source.write_bytes(source.read_bytes() + b'changed')

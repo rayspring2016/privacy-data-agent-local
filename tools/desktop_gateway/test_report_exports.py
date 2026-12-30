@@ -13,7 +13,7 @@ import pytest
 
 @pytest.fixture
 def flow(tmp_path):
-    spec = importlib.util.spec_from_file_location('report_hook', os.environ.get('HOOK_PATH', str(Path(__file__).with_name('desktop_hook.py'))))
+    spec = importlib.util.spec_from_file_location('report_hook', os.environ['HOOK_PATH'])
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
     gate.DISPLAY_MARKER = tmp_path / 'not-active.json'
@@ -126,7 +126,7 @@ else:
     command = shlex.join(['/usr/bin/python3', '-c', code])
     runner = f'''import importlib.util
 from pathlib import Path
-spec=importlib.util.spec_from_file_location('gate',{os.environ.get('HOOK_PATH', str(Path(__file__).with_name('desktop_hook.py')))!r})
+spec=importlib.util.spec_from_file_location('gate',{os.environ['HOOK_PATH']!r})
 gate=importlib.util.module_from_spec(spec);spec.loader.exec_module(gate)
 raise SystemExit(gate.run_scoped(Path({str(marker)!r}),{command!r},'test'))
 '''

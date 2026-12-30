@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import zipfile
-import csv
 import json
 import re
 from datetime import datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-from io import BytesIO, StringIO
+from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
@@ -96,6 +95,7 @@ def create_encrypted_zip_bundle(
 from privacy_data_agent.detectors import detect_header_row
 from privacy_data_agent.mapping_store import load_local_mapping, save_mapping_table
 from privacy_data_agent.models import MappingFile
+from privacy_data_agent.pipeline import read_csv_bytes
 from privacy_data_agent.restorer import restore_bytes, restore_report
 from privacy_data_agent.workbook_anonymizer import anonymize_xlsx_bytes
 from privacy_data_agent.document_anonymizer import (
@@ -125,32 +125,7 @@ def read_uploaded_table(filename: str, content: bytes, header_row: int | None = 
 
 
 def _read_uploaded_csv(buffer: BytesIO, header_row: int | None) -> pd.DataFrame:
-    text = _decode_csv_bytes(buffer.getvalue())
-    if header_row is None:
-        header_row = _detect_csv_header_row(text)
-    return pd.read_csv(StringIO(text), header=max(0, header_row - 1), dtype=object)
-
-
-def _decode_csv_bytes(content: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk", "big5"):
-        try:
-            return content.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return content.decode("utf-8-sig", errors="replace")
-
-
-def _detect_csv_header_row(text: str) -> int:
-    lines = []
-    reader = csv.reader(StringIO(text))
-    for row in reader:
-        if row:
-            lines.append(row)
-        if len(lines) >= 3:
-            break
-    if not lines:
-        return 1
-    return detect_header_row(lines)
+    return read_csv_bytes(buffer.getvalue(), header_row)
 
 
 def _read_uploaded_excel(buffer: BytesIO, header_row: int | None) -> pd.DataFrame:

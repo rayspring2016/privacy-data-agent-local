@@ -21,9 +21,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 APP = Path.home() / '.local/share/ai-file-privacy-app'
-VERSION = '1.15.9'
+VERSION = '1.16.0'
 RUNTIME = 'v' + VERSION
-GATEWAY_FILES = ['desktop_hook.py', 'desktop_privacy.py', 'safe_files.py', 'excel_headers.py', 'document_gateway.py', 'local_restore_excel.py']
+GATEWAY_FILES = ['pii_identifiers.py', 'desktop_hook.py', 'desktop_privacy.py', 'safe_files.py', 'excel_headers.py', 'document_gateway.py', 'local_restore_excel.py']
 
 
 def digest(path):
@@ -100,7 +100,7 @@ def deploy_gateway_only(gateway, manifest):
     src = REPO / 'tools/desktop_gateway'
     if digest(src / 'local_restore_excel.py') not in (src / 'desktop_hook.py').read_text():
         raise ValueError('RESTORE_LAUNCHER_MISMATCH')
-    order = ['local_restore_excel.py', 'excel_headers.py', 'document_gateway.py',
+    order = ['pii_identifiers.py', 'local_restore_excel.py', 'excel_headers.py', 'document_gateway.py',
              'safe_files.py', 'desktop_hook.py', 'desktop_privacy.py']
     names = [name for name in order if name in gateway]
     if set(names) != set(gateway):

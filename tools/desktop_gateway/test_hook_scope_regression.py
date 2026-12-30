@@ -124,15 +124,80 @@ def test_singular_resume_release_does_not_release_ambiguous_batch(flow):
     assert denied(read(a)) and denied(read(b))
 
 
-def test_pdf_release_with_spaces_stays_pinned_across_turns(flow, tmp_path):
+@pytest.mark.parametrize('left,right', [('"', '"'), ("'", "'"), ('‘', '’'), ('`', '`')])
+def test_pdf_release_with_spaces_stays_pinned_across_turns(flow, tmp_path, left, right):
     a, b, out, prompt, read, failed, bash, value = flow
     resume = tmp_path / 'synthetic 简历.pdf'; resume.write_text('synthetic resume only')
-    prompt(f'先脱敏读取 "{resume}"'); failed(resume)
-    prompt(f'"{resume}" 放行，直接读取')
+    prompt(f'先脱敏读取 {left}{resume}{right}'); failed(resume)
+    prompt(f'{left}{resume}{right} 放行，直接读取')
     assert not denied(read(resume))
-    prompt(f'继续读取 "{resume}"')
+    prompt(f'继续读取 {left}{resume}{right}')
     assert not denied(read(resume))
     assert denied(read(b))
+
+
+def test_released_file_can_be_scoped_while_other_file_still_failed(flow):
+    import shlex
+    a, b, _, prompt, read, failed, bash, value = flow
+    prompt(f'先脱敏读取 {a}\n{b}')
+    failed(a); failed(b)
+    prompt(f'{a} 放行')
+    assert value()['failed']
+    assert not denied(read(a)) and denied(read(b))
+    result = bash('cat ' + shlex.quote(str(a)))
+    output = result.get('hookSpecificOutput', {})
+    assert output.get('permissionDecision') != 'deny'
+    assert '--scoped-exec' in str(output.get('updatedInput', {}))
+
+
+def test_released_file_scoped_execution_keeps_failed_original_blocked(flow):
+    import shlex
+    import subprocess
+    import sys
+    a, b, _, prompt, _, failed, _, value = flow
+    prompt(f'先脱敏读取 {a}\n{b}')
+    failed(a); failed(b)
+    prompt(f'{a} 放行')
+    marker = next((a.parent / 'state').glob('*.json'))
+    code = f'''from pathlib import Path
+assert Path({str(a)!r}).read_text() == 'synthetic only'
+try:
+    Path({str(b)!r}).read_text()
+except PermissionError:
+    print('FAILED_ORIGINAL_DENIED')
+else:
+    raise AssertionError('unapproved original was readable')
+'''
+    command = shlex.join(['/usr/bin/python3', '-c', code])
+    runner = f'''import importlib.util
+from pathlib import Path
+s=importlib.util.spec_from_file_location('gate',{os.environ['HOOK_PATH']!r})
+g=importlib.util.module_from_spec(s);s.loader.exec_module(g)
+raise SystemExit(g.run_scoped(Path({str(marker)!r}),{command!r},{value()['revision']!r}))
+'''
+    result = subprocess.run([sys.executable, '-B', '-I', '-c', runner], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert 'FAILED_ORIGINAL_DENIED' in result.stdout
+
+
+def test_only_current_session_tool_output_is_readable(flow, tmp_path):
+    a, _, _, prompt, _, _, _, _ = flow
+    prompt(f'先脱敏读取 {a}')
+    transcript = tmp_path / '.claude/projects/synthetic/session.jsonl'
+    results = transcript.with_suffix('') / 'tool-results'
+    results.mkdir(parents=True)
+    own = results / 'synthetic.txt'
+    own.write_text('synthetic tool output')
+    gate = load_gate()
+    def read_output(path, session=transcript):
+        return gate.hook(dict(hook_event_name='PreToolUse', session_id='scope',
+            cwd=str(tmp_path), transcript_path=str(session), tool_name='Read',
+            tool_input={'file_path': str(path)}), tmp_path / 'state')
+    assert not denied(read_output(own))
+    assert denied(read_output(own, transcript.with_name('other.jsonl')))
+    own.unlink()
+    own.symlink_to(a)
+    assert denied(read_output(own))
 
 
 @pytest.mark.parametrize('template', [

@@ -15,6 +15,32 @@ def test_default_archive_includes_gateway_version():
     assert release.default_archive().name.endswith(f"-v{engine}-gateway-{gateway}.zip")
 
 
+def test_isolated_check_uses_disposable_archive_and_cleans_up(monkeypatch, tmp_path):
+    source = tmp_path / "synthetic.py"
+    source.write_text("# synthetic")
+    files = {"tools/desktop_gateway/synthetic.py": source}
+    visited = []
+    monkeypatch.setattr(sys, "argv", ["verify_release.py", "--isolated"])
+    monkeypatch.setattr(release, "inventory", lambda: files)
+    def check(archive, selected):
+        release.verify(archive, selected)
+        assert archive.parent != release.ROOT / "release"
+        visited.append(archive)
+    monkeypatch.setattr(release, "test_archive", check)
+    release.main()
+    assert len(visited) == 1
+    assert not visited[0].parent.exists()
+    assert source.read_text() == "# synthetic"
+
+
+@pytest.mark.parametrize("args", [["--build"], ["existing.zip"]])
+def test_isolated_check_rejects_release_mutation_arguments(monkeypatch, args):
+    monkeypatch.setattr(sys, "argv", ["verify_release.py", "--isolated", *args])
+    with pytest.raises(SystemExit) as error:
+        release.main()
+    assert error.value.code == 2
+
+
 def test_archives_are_immutable_and_checked_beyond_engine(tmp_path):
     file = tmp_path / "desktop_hook.py"
     file.write_text("# reviewed")

@@ -26,7 +26,7 @@ def isolated(monkeypatch):
 
 def code_of(tmp_path, path):
     with pytest.raises(Exception) as error:
-        gateway.call('prepare_file', {'source_path': str(path)}, tmp_path / 'state')
+        gateway.call('prepare_file', {'source_path': str(path), 'policy': {'salary': 'mask'}}, tmp_path / 'state')
     return gateway.error_code(error.value, 'prepare_file')
 
 
@@ -61,7 +61,7 @@ def test_gb18030_gets_friendly_code(tmp_path):
 def test_corrupt_manifest_is_not_encoding_error(tmp_path):
     state = tmp_path / 'state'
     p = tmp_path / 'ok.csv'; p.write_text('项目\nA\n', encoding='utf-8')
-    result = gateway.call('prepare_file', {'source_path': str(p)}, state)
+    result = gateway.call('prepare_file', {'source_path': str(p), 'policy': {'salary': 'mask'}}, state)
     (state / 'private/published.json').write_text('{broken')
     with pytest.raises(Exception) as error:
         gateway.call('read_prepared', {'artifact_id': result['artifact_ids'][0]}, state)
@@ -71,7 +71,7 @@ def test_corrupt_manifest_is_not_encoding_error(tmp_path):
 def test_corrupt_artifact_bytes_not_labelled_encoding(tmp_path):
     state = tmp_path / 'state'
     p = tmp_path / 'ok.csv'; p.write_text('项目\nA\n', encoding='utf-8')
-    result = gateway.call('prepare_file', {'source_path': str(p)}, state)
+    result = gateway.call('prepare_file', {'source_path': str(p), 'policy': {'salary': 'mask'}}, state)
     name = result['artifact_ids'][0]
     (state / 'workspace/prepared' / name).write_bytes(b'\xff\xfe\x00bad')
     manifest = json.loads((state / 'private/published.json').read_text())

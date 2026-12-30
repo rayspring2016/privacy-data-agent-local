@@ -12,7 +12,7 @@ import safe_files as safe
 
 def test_broker_version_and_selector_help():
     hello = gateway.rpc({'id': 1, 'method': 'initialize'})['result']
-    assert hello['serverInfo']['version'] == '1.3.5'
+    assert hello['serverInfo']['version'] == gateway.GATEWAY_VERSION
     tools = gateway.rpc({'id': 2, 'method': 'tools/list'})['result']['tools']
     schema = next(t for t in tools if t['name'] == 'prepare_file')['inputSchema']
     help_text = schema['properties']['column_rules']['description']

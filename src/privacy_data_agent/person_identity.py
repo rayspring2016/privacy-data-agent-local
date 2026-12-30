@@ -9,7 +9,7 @@ from uuid import uuid4
 import pandas as pd
 from openpyxl.utils.cell import get_column_letter
 
-from privacy_data_agent.detectors import EMPLOYEE_EMAIL_HEADERS, EMPLOYEE_ID_HEADERS, ID_NUMBER_RE, detect_column_entity_type, is_pass_through_column, looks_like_short_chinese_person_name
+from privacy_data_agent.detectors import EMPLOYEE_EMAIL_HEADERS, EMPLOYEE_ID_HEADERS, ID_NUMBER_RE, _normalize_column_name, detect_column_entity_type, is_pass_through_column, is_private_text_column, looks_like_short_chinese_person_name
 from privacy_data_agent.models import EmployeeIdentity, EntityType
 
 
@@ -62,11 +62,11 @@ class EmployeeIdentityResolver:
     def _columns(self, headers):
         types = [detect_column_entity_type(str(header)) for header in headers]
         names = [i for i, kind in enumerate(types) if kind == EntityType.EMPLOYEE]
-        primary = [i for i in names if str(headers[i]).strip().lower() in PRIMARY_NAME_HEADERS]
+        primary = [i for i in names if _normalize_column_name(headers[i]) in PRIMARY_NAME_HEADERS]
         if not primary:
             ids, _ = self._identity_columns(headers)
             primary = [i for i in names if i - 1 in ids and (
-                "归属" in str(headers[i]) or str(headers[i]).strip().lower() == "leader"
+                "归属" in str(headers[i]) or _normalize_column_name(headers[i]) == "leader"
             )]
         return types, names, primary
 
@@ -77,7 +77,7 @@ class EmployeeIdentityResolver:
                 or any(_text(values[i]).lower() in PRIMARY_NAME_HEADERS for i in primary))
 
     def _identity_columns(self, headers):
-        normalized = [str(header).strip().lower() for header in headers]
+        normalized = [_normalize_column_name(header) for header in headers]
         return (
             [i for i, header in enumerate(normalized) if header in EMPLOYEE_ID_HEADERS],
             [i for i, header in enumerate(normalized) if header in EMPLOYEE_EMAIL_HEADERS],
@@ -250,7 +250,7 @@ class EmployeeIdentityResolver:
                 if any(term in label for term in ("客户联系人", "客户姓名", "联系人")):
                     anchors = [
                         (_text(values[i]), str(headers[i])) for i, kind in enumerate(types)
-                        if kind == EntityType.CUSTOMER and _text(values[i])
+                        if kind == EntityType.CUSTOMER and _text(values[i]) and not is_private_text_column(str(headers[i]))
                     ]
                     if anchors:
                         payload = json.dumps([label, name, anchors], ensure_ascii=False)

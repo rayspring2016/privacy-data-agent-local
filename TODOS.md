@@ -1,6 +1,6 @@
 # TODOS
 
-## [P3] cli anonymize 处理 .pdf 时裸崩
+## [已完成 1.16.0：改为中文提示并指向 prepare-document] cli anonymize 处理 .pdf 时裸崩
 
 **What:** `cli anonymize x.pdf` 无论传不传任何开关都会抛未捕获的 `ValueError: Unsupported input file type: .pdf`，而不是友好提示。
 

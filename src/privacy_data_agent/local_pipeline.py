@@ -13,7 +13,7 @@ from privacy_data_agent.mapping_store import load_local_mapping, save_mapping_ta
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.person_identity import IdentityReviewError
 from privacy_data_agent.pipeline import read_input_table
-from privacy_data_agent.restorer import restore_report
+from privacy_data_agent.restorer import restore_bytes
 from privacy_data_agent.workbook_anonymizer import anonymize_xlsx_file
 
 
@@ -267,19 +267,21 @@ def restore_report_file(
     output_path: str | Path,
 ) -> LocalRestoreArtifacts:
     mapping = load_local_mapping(Path(mapping_path))
-    report = Path(report_path).read_text(encoding="utf-8")
+    content = Path(report_path).read_bytes()
     restored_path = Path(output_path)
+    if Path(report_path).suffix.lower() in {".xlsx", ".docx", ".pptx", ".pdf"} and restored_path.suffix.lower() != Path(report_path).suffix.lower():
+        raise ValueError(f"输出文件后缀须与来源一致（{Path(report_path).suffix.lower()}），请用 --output 指定。")
     if restored_path.exists():
         raise FileExistsError("输出文件已存在，为避免覆盖已停止；请换一个输出路径或先移走旧文件。")
     # Residual tokens or mapping conflicts raise here, before any output file exists.
-    restored = restore_report(report, mapping)
+    restored = restore_bytes(content, Path(report_path).name, mapping)
     restored_path.parent.mkdir(parents=True, exist_ok=True)
     import os
     import tempfile
 
     fd, pending = tempfile.mkstemp(dir=restored_path.parent, prefix=".restore-", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, "wb") as stream:
             stream.write(restored)
         os.replace(pending, restored_path)
     finally:

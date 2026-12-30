@@ -19,7 +19,7 @@ def prepare_document(source, snapshot, state, policy, rules_path=None):
         if not isinstance(rules_path, str) or not Path(rules_path).is_absolute():
             raise ValueError('INVALID_DOCUMENT_RULES')
         try:
-            rules = json.loads(safe.source_snapshot(Path(rules_path)).decode('utf-8-sig'))
+            rules = json.loads(safe.source_snapshot(safe.resolve_system_alias(Path(rules_path))).decode('utf-8-sig'))
         except Exception:
             raise ValueError('INVALID_DOCUMENT_RULES') from None
     rules = validate_document_rules(rules)
@@ -29,12 +29,16 @@ def prepare_document(source, snapshot, state, policy, rules_path=None):
     destination = public / f'{run}-1.csv'
     with UnifiedIdentityStore() as identities:
         result = prepare_document_text(snapshot, source.suffix.lower(), rules, identities.mapping, policy['salary'] != 'keep')
-        rows = [[line] for line in result.text.splitlines() if line.strip()]
+        text, mapping = result.text, result.mapping
+        if rules['mode'] != 'custom':
+            # Second pass for formats the engine misses; the audit below re-checks the final text.
+            text, mapping = safe.mask_missed_identifiers(text, mapping, policy['salary'] != 'keep')
+        rows = [[line] for line in text.splitlines() if line.strip()]
         safe.audit_prepared(rows, ['document_text'], policy, document_rules=rules)
         mapping_path = private / f'{run}.mapping.json'
         with mapping_path.open('x', encoding='utf-8') as stream:
-            os.chmod(mapping_path, 0o600); stream.write(result.mapping.model_dump_json(indent=2))
-        identities.save(result.mapping)
+            os.chmod(mapping_path, 0o600); stream.write(mapping.model_dump_json(indent=2))
+        identities.save(mapping)
     headers = ['field_1_document_text']
     columns = [{'field': headers[0], 'kind': 'document_text', 'label': None}]
     fd, pending = tempfile.mkstemp(dir=private, prefix='.document-')

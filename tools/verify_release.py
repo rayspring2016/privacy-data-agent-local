@@ -76,7 +76,7 @@ def verify(archive, files):
 
 def test_archive(archive, files):
     with tempfile.TemporaryDirectory(prefix="pda-release-") as temp:
-        home = Path(temp)
+        home = Path(temp).resolve()  # macOS spells /private/var as /var; launchers pin the real path
         root = home / PACKAGE
         with ZipFile(archive) as z:
             z.extractall(home)
@@ -93,7 +93,7 @@ def test_archive(archive, files):
         shutil.copytree(vendor, gateway / "vendor", symlinks=True)
         (gateway / "python-interpreter").write_text(sys.executable + "\n")
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "PDA_NATIVE_RECALC") if key in os.environ}
-        env.update(HOME=temp, TMPDIR=temp, PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1",
+        env.update(HOME=str(home), TMPDIR=str(home), PYTHONPATH=str(src), PYTHONDONTWRITEBYTECODE="1",
                    PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PDA_PYTHON=sys.executable, HOOK_PATH=str(gateway / "desktop_hook.py"))
         def run(*args):
             subprocess.run([sys.executable, "-B", *args], cwd=root, env=env, check=True)
@@ -122,8 +122,19 @@ def test_archive(archive, files):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", action="store_true", help="Create a new release and verify its content")
+    parser.add_argument("--isolated", action="store_true", help="Test reviewed sources in a disposable package without changing releases")
     parser.add_argument("archive", nargs="?", type=Path)
     args = parser.parse_args()
+    if args.isolated:
+        if args.build or args.archive:
+            parser.error("--isolated cannot be combined with --build or an archive")
+        files = inventory()
+        with tempfile.TemporaryDirectory(prefix="pda-source-check-") as temp:
+            archive = Path(temp) / default_archive().name
+            build(archive, files)
+            test_archive(archive, files)
+        print("PASS: isolated engine and gateway tests; existing releases unchanged")
+        return
     if args.build and args.archive:
         parser.error("Build names are derived from the engine and gateway versions")
     files = inventory()

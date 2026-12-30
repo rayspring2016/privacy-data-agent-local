@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pandas as pd
@@ -8,11 +9,19 @@ from cryptography.fernet import Fernet, InvalidToken
 from privacy_data_agent.models import EntityType, MappingEntry, MappingFile
 
 
-def save_mapping_file(mapping: MappingFile, path: Path, key: str) -> None:
+def write_private(path: Path, content: bytes) -> None:
+    """Originals are readable by the current user only, also when an older file is overwritten."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as stream:
+        if os.name == "posix":
+            os.fchmod(stream.fileno(), 0o600)
+        stream.write(content)
+
+
+def save_mapping_file(mapping: MappingFile, path: Path, key: str) -> None:
     payload = mapping.model_dump_json().encode("utf-8")
     encrypted = Fernet(key.encode("utf-8")).encrypt(payload)
-    path.write_bytes(encrypted)
+    write_private(path, encrypted)
 
 
 def load_mapping_file(path: Path, key: str) -> MappingFile:
@@ -24,8 +33,7 @@ def load_mapping_file(path: Path, key: str) -> MappingFile:
 
 
 def save_plain_mapping_file(mapping: MappingFile, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(mapping.model_dump_json(indent=2), encoding="utf-8")
+    write_private(path, mapping.model_dump_json(indent=2).encode("utf-8"))
 
 
 def load_plain_mapping_file(path: Path) -> MappingFile:
@@ -33,12 +41,12 @@ def load_plain_mapping_file(path: Path) -> MappingFile:
 
 
 def save_mapping_table(mapping: MappingFile, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     rows = [
         {"entity_type": entry.entity_type.value, "token": entry.token, "original": entry.original}
         for entry in mapping.entries
     ]
-    pd.DataFrame(rows, columns=["entity_type", "token", "original"]).to_csv(path, index=False)
+    table = pd.DataFrame(rows, columns=["entity_type", "token", "original"]).to_csv(index=False)
+    write_private(path, table.encode("utf-8"))
 
 
 def load_mapping_table(path: Path) -> MappingFile:

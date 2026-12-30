@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 
 from privacy_data_agent.models import MappingFile
-from privacy_data_agent.workbook_metadata import replace_workbook_metadata
+from privacy_data_agent.workbook_metadata import replace_sheet_lists, replace_workbook_metadata
 from privacy_data_agent.workbook_names import rename_xlsx_sheets
 
 
@@ -76,54 +76,38 @@ def restore_report(report: str, mapping: MappingFile) -> str:
     return restored
 
 
+def _restore_ooxml(document, mapping: MappingFile) -> bytes:
+    """Restore every paragraph of a DOCX/PPTX, including headers, notes and tokens split over runs."""
+    from privacy_data_agent.ooxml_text import substitute, xml_parts
+
+    state = _STATE.get() or _RestoreState(mapping)
+    for _, root, save in xml_parts(document.part.package):
+        if substitute(root, state.pattern, state.replace):
+            save()
+    properties = document.core_properties
+    for field in ("title", "subject", "keywords", "comments", "category"):
+        value = getattr(properties, field)
+        if value and state.replace(value) != value:
+            setattr(properties, field, state.replace(value)[:255])
+    for part in document.part.package.iter_parts():
+        for relation in part.rels.values():
+            if relation.is_external:
+                relation._target = state.replace(relation._target)
+    buf = BytesIO()
+    document.save(buf)
+    return buf.getvalue()
+
+
 def _restore_docx(content: bytes, mapping: MappingFile) -> bytes:
     from docx import Document
 
-    doc = Document(BytesIO(content))
-
-    def _patch_paragraph(para) -> None:
-        for run in para.runs:
-            replaced = _replace_all(run.text, mapping)
-            if replaced != run.text:
-                run.text = replaced
-
-    for para in doc.paragraphs:
-        _patch_paragraph(para)
-    for table in doc.tables:
-        for row in table.rows:
-            for cell in row.cells:
-                for para in cell.paragraphs:
-                    _patch_paragraph(para)
-
-    buf = BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+    return _restore_ooxml(Document(BytesIO(content)), mapping)
 
 
 def _restore_pptx(content: bytes, mapping: MappingFile) -> bytes:
     from pptx import Presentation
 
-    prs = Presentation(BytesIO(content))
-    for slide in prs.slides:
-        for shape in slide.shapes:
-            if shape.has_text_frame:
-                for para in shape.text_frame.paragraphs:
-                    for run in para.runs:
-                        replaced = _replace_all(run.text, mapping)
-                        if replaced != run.text:
-                            run.text = replaced
-            if shape.has_table:
-                for row in shape.table.rows:
-                    for cell in row.cells:
-                        for para in cell.text_frame.paragraphs:
-                            for run in para.runs:
-                                replaced = _replace_all(run.text, mapping)
-                                if replaced != run.text:
-                                    run.text = replaced
-
-    buf = BytesIO()
-    prs.save(buf)
-    return buf.getvalue()
+    return _restore_ooxml(Presentation(BytesIO(content)), mapping)
 
 
 def _restore_xlsx(content: bytes, mapping: MappingFile) -> bytes:
@@ -165,6 +149,9 @@ def _restore_xlsx(content: bytes, mapping: MappingFile) -> bytes:
                         cell.data_type = "s"
 
     replace_workbook_metadata(workbook, lambda text: _replace_all(text, mapping))
+    for worksheet in workbook:
+        restore = lambda text: _replace_all(text, mapping)
+        replace_sheet_lists(worksheet, restore, restore)
     if not preserve:
         for worksheet in workbook:
             for address, attributes in formula_attributes.get(worksheet.title, {}).items():

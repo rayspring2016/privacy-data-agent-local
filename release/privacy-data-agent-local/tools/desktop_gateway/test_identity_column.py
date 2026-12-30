@@ -34,7 +34,7 @@ def write(tmp_path, name, rows):
 
 
 def prepare(path, tmp_path, rules=None):
-    result = safe.prepare(path, tmp_path / 'state', None, column_rules=rules)
+    result = safe.prepare(path, tmp_path / 'state', {'salary': 'mask'}, column_rules=rules)
     return list(csv.reader(Path(result['prepared_files'][0]).open(encoding='utf-8-sig', newline='')))
 
 
