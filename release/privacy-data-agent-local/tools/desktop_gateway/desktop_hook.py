@@ -37,6 +37,10 @@ PRIVATE_ROOT = Path.home() / '.local/share/ai-file-privacy/local-display'
 DISPLAY_MARKER = Path.home() / '.local/share/ai-file-privacy/private/local-display-active.json'
 LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不得进入 AI；本机私密窗口运行时禁止 AI 电脑控制和截图。仅可分析匿名预览或网关脱敏输出。'
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
+NO_FILE_TOOLS = {'ToolSearch', 'AskUserQuestion', 'send_message', 'collaborationsend_message'}
+NATIVE_APPROVAL_PROMPT = ('LOCAL_PRIVACY：本会话有受保护的原件，多数 shell 命令会在隔离环境执行，无法嵌套在 Codex 沙箱内。'
+                          '发出这类命令时直接带 sandbox_permissions="require_escalated" 走原生审批，隔离仍然生效；'
+                          'pwd、读取代码文件等只读检查无需提权。')
 RULE = ('LOCAL_PRIVACY_REQUIRED：业务原件先 local_privacy.prepare_file，再 read_prepared；失败停止，不回退原文。'
         '明确“放行／不脱敏／已脱敏／空白模板”只对指定文件生效并沿后续步骤，新文件不继承。'
         '代码维护、普通输出和匿名结果不触发输入预处理；未放行原件仍禁止普通工具读取。')
@@ -83,6 +87,97 @@ def pasted_identifiers(prompt):
     if counts.get('email', 0) < 3: counts.pop('email', None)
     if not counts or re.search(NO_PRIVACY, request_text(prompt), re.I) and not hedged_authorization(prompt): return {}
     return {KIND_NAMES[kind]: count for kind, count in counts.items()}
+
+
+def orca_paste_attachment(path):
+    """Return True only for a regular, single-link Orca paste attachment."""
+    path = Path(path)
+    try:
+        home = Path.home().resolve()
+        expected = home / 'Library/Application Support/orca/agent-session-attachments'
+        real = path.resolve(strict=True)
+        return (path.name.startswith('orca-paste-') and path.suffix.lower() == '.txt'
+                and real.parent.parent == expected
+                and not path.is_symlink() and path.stat().st_nlink == 1
+                and path.is_file())
+    except OSError:
+        return False
+
+
+PERSON_HEADER = (r'(?:员工)?(?:姓名|名字|花名|工号|员工号|部门|岗位|职位|职级|月薪|年薪|薪资|工资|薪酬|底薪|奖金|'
+                 r'绩效(?:等级|评级|分数)?|考核(?:结果|等级)?|入职(?:日期|时间)?|离职(?:日期|时间)?)|name|employee|salary|department|title')
+PAY_WORDS = r'(?:月薪|年薪|薪资|工资|薪酬|底薪|奖金)'
+PERSONNEL_SHAPES = (PAY_WORDS + r'[^\n\d]{0,8}(?:\d{3,}|\d+(?:\.\d+)?\s*[kK万])', r'(?:姓名|员工)\s*[:：=]\s*\S')
+NAMED_NUMBER_ROW = (r'(?m)^[ \t]*[一-鿿]{2,4}[ \t,，|]+(?:[^\s,，|]{1,20}[ \t,，|]+){0,3}'
+                    r'\d{3,}(?:\.\d+)?元?(?=[ \t,，|]|$)')
+PASTE_PROTECT = (r'(?:员工|客户|人员|薪酬|薪资|工资|奖金|绩效|考核|人事|候选人).{0,10}(?:原始|原表|原件|数据|名单|明细|清单|信息|表(?![达现示明]))'
+                 r'|花名册|敏感(?:数据|信息|内容|资料|文件)|(?:这是|都是|属于).{0,4}敏感'
+                 r'|(?:帮我|帮忙|请|先|需要|要|把).{0,8}(?:脱敏|匿名化)(?!工具|网关|程序|代码|功能|规则|插件)'
+                 r'|(?:脱敏|匿名化)(?:一下|后再)')
+
+
+def looks_like_personnel_data(content):
+    '''Tables and pay statements about people; deliberately errs towards protection.'''
+    lines = content.splitlines()
+    if sum(bool(re.search(r'\S\t+\S', line)) for line in lines) >= 2:
+        return True   # spreadsheet cells pasted as tabs
+    for line in lines:
+        cells = re.split(r'[\s|,，]+', line)
+        if len({cell for cell in cells if re.fullmatch(PERSON_HEADER, cell, re.I)}) >= 2:
+            return True
+    return (any(re.search(shape, content) for shape in PERSONNEL_SHAPES)
+            or len(re.findall(NAMED_NUMBER_ROW, content)) >= 2)
+
+
+def orca_paste_needs_protection(path):
+    if not orca_paste_attachment(path):
+        return True
+    try:
+        source = Path(__file__).with_name('pii_identifiers.py')
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('paste_pii_identifiers', source)
+        finder = importlib.util.module_from_spec(spec); spec.loader.exec_module(finder)
+        content = Path(path).read_text(encoding='utf-8')
+        return bool(finder.find(content, deep=True, salary=True)) or looks_like_personnel_data(content)
+    except (OSError, UnicodeError, ValueError):
+        return True
+
+
+def releasable_paste(path, hold):
+    '''A pasted log or note: not held by an earlier request, and nothing in it looks personal.'''
+    return path not in hold and orca_paste_attachment(path) and not orca_paste_needs_protection(path)
+
+
+def asks_protection(prompt):
+    text = re.sub(CONFIRMED, ' ', instructions(prompt), flags=re.I)
+    if maintenance_request(text, []):
+        return False
+    return explicit_privacy(text) or bool(re.search(PASTE_PROTECT, text, re.I))
+
+
+def strip_releasable_pastes(prompt, hold):
+    '''A pasted log is message text, not an input file. A release stays on the normal path.'''
+    if re.search(AUTHORIZATION, request_text(prompt), re.I):
+        return prompt
+    return re.sub(PATH_PATTERN, lambda m: ' ' if releasable_paste(os.path.abspath(unquote(m.group())), hold)
+                  else m.group(), prompt, flags=re.I)
+
+
+def release_clean_pastes(previous, hold):
+    '''Re-judge pastes that an earlier version or turn locked without looking inside.'''
+    drop = {path for path in set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
+            if releasable_paste(path, hold)}
+    if not drop:
+        return previous
+    value = dict(previous, protected_inputs=[p for p in previous.get('protected_inputs', []) if p not in drop])
+    inputs = previous.get('inputs', [])
+    value['inputs'] = [item for item in inputs if item['path'] not in drop]
+    if len(value['inputs']) != len(inputs) and not value.get('implicit_pending'):
+        value['required'] = any(item['role'] == 'sensitive' for item in value['inputs'])
+    if value.get('failed_inputs'):
+        value['failed_inputs'] = [p for p in value['failed_inputs'] if p not in drop]
+        value['failed'] = bool(value['failed_inputs'])
+    return value
 
 
 def mentions_original(prompt, event, value):
@@ -874,6 +969,20 @@ def freeze_input(path, cache, identity=None, digest=None):
     return target
 
 
+SANDBOX_START_FAILED = ('LOCAL_PRIVACY_SANDBOX_START_FAILED：隔离环境未能启动，命令没有执行。'
+                        '请通过客户端原生审批（require_escalated）重试同一条原命令；不得移除文件隔离。')
+EXIT_NOTE = '（提示：命令在隔离环境中运行并返回 {code}；该环境不能访问私密目录、未放行原件和网络。）'
+
+
+def run_isolated(safe, policy_path, command, env, cwd, temporary):
+    '''Run inside the sandbox. The marker written first shows whether the sandbox started at all.'''
+    started = Path(temporary) / '.started'
+    script = ': > ' + shlex.quote(str(started)) + '\n' + command
+    result = subprocess.run([safe.NODE, str(safe.SRT), '--settings', str(policy_path), '--', '/bin/sh', '-c', script],
+                            env=env, cwd=cwd)
+    return result.returncode, started.exists()
+
+
 def run_scoped(marker, command, revision):
     """Run arbitrary authoring code with only this task's approved files visible."""
     import importlib.util
@@ -934,9 +1043,8 @@ def run_scoped(marker, command, revision):
         env = safe.clean_environment(task, 'analysis')
         env.update({'AI_FILE_INPUTS': json.dumps(aliases), 'TMPDIR': temporary, 'PYTHONNOUSERSITE': '1',
                     'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'})
-        result = subprocess.run([safe.NODE, str(safe.SRT), '--settings', str(policy_path), '--', '/bin/sh', '-c', command],
-                                env=env, cwd=home)
-        succeeded = result.returncode == 0
+        returncode, started = run_isolated(safe, policy_path, command, env, home, temporary)
+        succeeded = returncode == 0
         # A failed command registers nothing; whatever it left on disk stays there, unverified.
         created = {name for name in fresh if succeeded and Path(name).is_file() and not Path(name).is_symlink()
                    and Path(name).stat().st_nlink == 1}
@@ -960,9 +1068,10 @@ def run_scoped(marker, command, revision):
                         validate_export(output)
                     registry[name] = hashlib.sha256(output.read_bytes()).hexdigest()
                 save_state(marker, current)
-        if result.returncode:
-            print('LOCAL_PRIVACY_EXECUTION_FAILED：受控执行失败；若系统拒绝启动权限，请通过客户端原生审批重试同一受控命令，不得移除文件隔离。\n' + ISOLATION_HINT, file=sys.stderr)
-        return result.returncode
+        if returncode:
+            print(EXIT_NOTE.format(code=returncode) + '\n' + ISOLATION_HINT if started else SANDBOX_START_FAILED,
+                  file=sys.stderr)
+        return returncode
 
 
 SHELL_TOOLS = {'Bash', 'exec_command', 'functions.exec_command'}
@@ -1037,11 +1146,10 @@ def run_maintenance(marker, command, revision, cwd):
         env.update({'HOME': temporary, 'CODEX_HOME': temporary + '/.codex', 'CLAUDE_CONFIG_DIR': temporary + '/.claude',
                     'TMPDIR': temporary, 'PYTHONNOUSERSITE': '1',
                     'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'})
-        result = subprocess.run([safe.NODE, str(safe.SRT), '--settings', str(policy_path), '--', '/bin/sh', '-c', command],
-                                env=env, cwd=work)
-    if result.returncode:
-        print('LOCAL_PRIVACY_MAINTENANCE_FAILED：受控维护命令未成功；私密目录、未放行原件和网络保持隔离。', file=sys.stderr)
-    return result.returncode
+        returncode, started = run_isolated(safe, policy_path, command, env, work, temporary)
+    if returncode:
+        print(EXIT_NOTE.format(code=returncode) if started else SANDBOX_START_FAILED, file=sys.stderr)
+    return returncode
 
 
 ISOLATION_HINT = ('提示：受控环境只能读取本次已批准文件；命令中请直接写该文件的绝对路径（会自动替换为批准的快照），'
@@ -1153,6 +1261,8 @@ def static_code_inspection(tool, args, value, cwd):
     if not words:
         return False
     name, rest = words[0], words[1:]
+    if name == 'pwd' and not rest:
+        return True
     if name == 'git':
         arguments = tuple(rest)
         if len(arguments) == 3 and arguments[:2] == ('log', '--oneline') and re.fullmatch(r'-\d+', arguments[2]):
@@ -1511,9 +1621,19 @@ def _hook(event, state):
             return {'decision': 'block', 'reason': PASTE_BLOCKED + '、'.join(f'{name} {count} 处' for name, count in exposed.items())}
         generated = value.get('generated_outputs', {})
         previous = value if marker.exists() else {'required': False}
+        hold = set(previous.get('paste_hold', []))
+        if asks_protection(prompt):
+            named = {os.path.abspath(unquote(m.group())) for m in re.finditer(PATH_PATTERN, prompt, re.I)}
+            hold |= {path for path in named | set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
+                     if orca_paste_attachment(path)}
+        else:
+            previous = release_clean_pastes(previous, hold)
+            prompt = strip_releasable_pastes(prompt, hold)
         carried = set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
         value = task_scope(prompt, previous)
         if generated: value['generated_outputs'] = generated
+        if hold: value['paste_hold'] = sorted(hold)
+        if previous.get('native_approval_hint'): value['native_approval_hint'] = True
         value['protected_inputs'] = sorted((carried | unreleased_originals(value)) - released_originals(value))
         value['turn_id'] = event.get('turn_id')
         value['revision'] = uuid4().hex
@@ -1526,18 +1646,27 @@ def _hook(event, state):
             value['privacy_context_signature'] = signature
             save_state(marker, value)
         # Enforcement remains active on every tool call; only repeated guidance is suppressed.
-        if not changed or not value['required']:
+        guidance = [RULE, USAGE, LOCAL_RULE] if changed and value['required'] else []
+        # Codex cannot nest the isolation inside its own sandbox, and drops approval flags added by a hook.
+        if (event.get('turn_id') and '/.claude/' not in str(event.get('transcript_path', ''))
+                and maintenance_originals(value) and not value.get('native_approval_hint')):
+            value['native_approval_hint'] = True
+            save_state(marker, value)
+            guidance.append(NATIVE_APPROVAL_PROMPT)
+        if not guidance:
             return {}
-        return {'hookSpecificOutput': {'hookEventName': kind,
-                                       'additionalContext': RULE+'\n'+USAGE+'\n'+LOCAL_RULE}}
+        return {'hookSpecificOutput': {'hookEventName': kind, 'additionalContext': '\n'.join(guidance)}}
     if kind in {'PreToolUse', 'PostToolUse'}:
-        if value.get('turn_id') and event.get('turn_id') and value['turn_id'] != event['turn_id']:
+        if (value.get('turn_id') and event.get('turn_id') and value['turn_id'] != event['turn_id']
+                and not event.get('agent_id')):
             return block(event)
         if kind == 'PreToolUse' and private_display_denied(event):
             return {'hookSpecificOutput': {'hookEventName':kind, 'permissionDecision':'deny',
                                           'permissionDecisionReason':LOCAL_RULE}}
         tool = event.get('tool_name', '')
         args = event.get('tool_input', {})
+        if tool in NO_FILE_TOOLS:
+            return {}   # none of these reads local files
         if kind == 'PreToolUse' and tool not in TOOLS and references_protected_original(
                 tool, args, value, event.get('cwd')):
             return deny(blocked_reason(value, maintenance_originals(value)))
@@ -1554,13 +1683,11 @@ def _hook(event, state):
                 path = os.path.abspath(requested)
                 known = {v['path'] for v in value.get('inputs', [])} | set(value.get('outputs', [])) | set(value.get('prepared', []))
                 if generated_output_matches(Path(path), value): known.add(path)
-                if path not in known:
+                if path not in known and not releasable_paste(path, value.get('paste_hold', [])):
                     value.setdefault('inputs', []).append({'path': path, 'role': 'sensitive', 'ready': False})
                     value['required'] = True
                     save_state(marker, value)
         guarded = value['required'] or value.get('failed') or any(v['role'] in {'unknown', 'safe', 'template'} for v in value.get('inputs', []))
-        if tool in {'ToolSearch', 'AskUserQuestion'}:
-            return {}   # neither reads local files
         if tool in TOOLS:
             if kind == 'PreToolUse' and value.get('failed') and tool.endswith('read_prepared'):
                 origin = value.get('artifacts', {}).get(args.get('artifact_id'))
@@ -1677,7 +1804,11 @@ def _hook(event, state):
         if (not guarded and kind == 'PreToolUse' and tool in SHELL_TOOLS and maintenance_originals(value)
                 and isinstance(args, dict) and not trusted_claude_launcher(tool, args)):
             # These exact shell no-ops inspect no files and need no sandbox process.
-            if args.get('command', args.get('cmd', '')).strip() in {'true', ':'}:
+            command = args.get('command', args.get('cmd', ''))
+            if command.strip() in {'true', ':'}:
+                return {}
+            # Reading plain code files needs no sandbox; git still does (repository fsmonitor programs).
+            if static_code_inspection(tool, args, value, event.get('cwd')) and shlex.split(command)[0] != 'git':
                 return {}
             return maintenance_rewrite(event, tool, args, value, marker)
         if not guarded:

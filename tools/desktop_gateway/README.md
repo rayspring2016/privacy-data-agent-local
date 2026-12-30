@@ -4,8 +4,12 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
-## Gateway 1.4.2 · engine 1.16.0
+## Gateway 1.4.3 · engine 1.16.0
 
+Subagent calls follow the parent session's protection scope. Orca paste attachments are
+released only when they hold no identifiers, do not look like personnel or pay data and
+the prompt does not ask for protection. Sandboxed commands report a start failure
+separately from their own exit code. `test_gateway_143_regressions.py` covers these.
 Token-efficient Hook guidance and bounded prepared-result pagination are included.
 `pii_identifiers.py` must be
 installed with the other gateway modules; the engine carries its own copy in
