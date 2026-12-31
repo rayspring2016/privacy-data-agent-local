@@ -464,18 +464,6 @@ def listed_with(declarations, matches, index):
     return index if wrapped and not re.match(plural, declarations[matches[end].end():]) else end
 
 
-# Words that say the named file is to be produced, immediately before its path.
-PRODUCES = (r'(?:写成|写到|写入|写进|导出(?:到|为|成)?(?:\s*(?:Excel|Word|PPT|PDF|CSV)\s*)?|存(?:为|到|成|在)|放(?:到|在|进)|'
-            r'保存(?:为|到|成)?|另存为?|生成(?:到)?|输出(?:到)?|创建|做成|整理成|汇总成|合并成|转换?成|文件名(?:用|叫|为)?|命名为?|叫做?|'
-            r'做(?:一)?(?:个|份|张)[^，,。；;\n]{0,6}表)\s*[:：]?\s*[“"「\'‘`]?\s*$')
-
-
-def asks_to_produce(prefix, after):
-    '''The user wants this file created, as opposed to supplying it later.'''
-    return (bool(re.search(PRODUCES, prefix, re.I)) and not re.search(r'等我|我(?:会|来|去|要|把|将|已)|稍后|待会', prefix)
-            and not re.match(r'\s*[”"」\'’`）)]?\s*(?:之后|以后|后)', after))
-
-
 def task_scope(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return dict(previous)
@@ -568,10 +556,6 @@ def task_scope(prompt, previous):
             kind = 'sensitive'
         if kind in {'safe', 'template', 'code'} and not os.path.lexists(path):
             # "写到 report.md": a file that does not exist yet is an output, never an approved input.
-            kind = 'output'
-        # A file that does not exist yet and is asked to be made is not an original, however often it is named.
-        if (kind in {'sensitive', 'unknown'} and not os.path.lexists(path)
-                and (path in outputs or asks_to_produce(prefix, declarations[match.end():]))):
             kind = 'output'
         if kind == 'output':
             outputs.append(path)

@@ -4,6 +4,11 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.8 · engine 1.16.0
+
+Withdraws the 1.4.6 rule that treated a not-yet-existing path as an output because of the wording
+around it; such a path is protected again. The rest of 1.4.6 stands.
+
 ## Gateway 1.4.7 · engine 1.16.0
 
 The deep scan masks an address that OCR split into spaced fragments. Cases live in `test_pii_identifiers.py`.

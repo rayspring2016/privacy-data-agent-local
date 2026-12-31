@@ -170,18 +170,10 @@ def test_isolated_run_may_write_the_new_file_the_command_names(gate, capfd, scri
     assert (outside / 'existing.xlsx').stat().st_mtime_ns == before
 
 
-@pytest.mark.parametrize('words', ['把汇总写成 {x}', '结果导出到 {x}', '汇总后存为 {x}', '做一个汇总表放到 {x}',
-                                   '按部门汇总,文件名用 {x}', '帮我做个表 {x}', '写入 {x}', '导出 Excel:{x}',
-                                   '把员工数据整理成 {x}', '生成到 {x} ,然后检查 {x}'])
-def test_naming_the_file_to_be_produced_does_not_lock_it(gate, words):
-    module, work, outside = gate
-    target = outside / 'summary.xlsx'
-    say(gate, words.format(x=target))
-    assert not denied(shell(gate, f'python3 make_report.py {target}'))
-
-
 @pytest.mark.parametrize('words', ['分析 {x}', '读取 {x}', '等我导出到 {x} 后帮我分析', '我把表放到 {x} 了,看一下',
-                                   '请先脱敏 {x}', '导出到 {x} 之后读取汇总'])
+                                   '请先脱敏 {x}', '导出到 {x} 之后读取汇总',
+                                   '把汇总写成 {x}', '结果导出到 {x}', '汇总后存为 {x}', '帮我做个表 {x}', '写入 {x}',
+                                   '把员工数据整理成 {x}'])
 def test_naming_a_file_the_user_will_supply_still_protects_it(gate, words):
     module, work, outside = gate
     target = outside / 'supplied.xlsx'
