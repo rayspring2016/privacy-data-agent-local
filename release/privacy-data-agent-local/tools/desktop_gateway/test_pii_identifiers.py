@@ -118,3 +118,47 @@ def test_identifiers_in_the_message_are_stopped(submit, prompt):
     '/synthetic/13800000001.py 解释', '<system-reminder>13800000001</system-reminder>继续'])
 def test_ordinary_messages_pass(submit, prompt):
     assert submit(prompt).get('decision') != 'block'
+
+
+# OCR splits letter-spaced addresses into fragments; none of the fragments may survive (gateway 1.4.7).
+SPACED = {
+    '邮箱:t est . user @ex a mpl e. c 本季度': 'test.user@example.c',
+    '邮箱：t est . user @ex a mpl e. c om': 'test.user@example.com',
+    'test.user @ example.com': 'test.user@example.com',
+    'test.user@example. com': 'test.user@example.com',
+    't est . user@example.com': 'test.user@example.com',
+    '联系 ｔｅｓｔ ＠ ｅｘａｍｐｌｅ ． ｃｏｍ 即可': 'test@example.com'}
+UNSPACED = ['Thanks. test@example.com please reply', 'a@example.com b@example.org', '单价 3 @ 5.5 元',
+            '版本 pkg@1.2.3 已发布', '排期 A @ 会议室', 'x y . z 没有符号']
+
+
+@pytest.mark.parametrize('text,value', SPACED.items())
+def test_spaced_email_is_one_whole_address(text, value):
+    found = [item for item in pii.find(text, deep=True) if item[2] == 'email']
+    assert [item[3] for item in found] == [value]
+    start, end = found[0][:2]
+    assert not any(c.isascii() and c.isalnum() for c in text[:start] + text[end:])
+
+
+@pytest.mark.parametrize('text', UNSPACED)
+def test_text_around_ordinary_at_signs_is_not_swallowed(text):
+    emails = [item for item in pii.find(text, deep=True) if item[2] == 'email']
+    assert all(' ' not in text[start:end] for start, end, *_ in emails)
+
+
+def test_spaced_rule_stays_out_of_the_shallow_prompt_scan():
+    assert pii.find('t est . user @ex a mpl e. c om') == []
+
+
+def test_document_with_spaced_email_is_masked_and_matches_the_plain_one(tmp_path, isolated):
+    source = tmp_path.resolve() / 'synthetic.docx'
+    document = Document()
+    document.add_paragraph('邮箱:t est . user @ex a mpl e. c om 合成内容')
+    document.add_paragraph('备用邮箱：test.user@example.com')
+    document.save(source)
+    state = tmp_path.resolve() / 'state'
+    result = gateway.call('prepare_file', {'source_path': str(source), 'policy': {'salary': 'mask'}}, state)
+    rows = gateway.call('read_prepared', {'artifact_id': result['artifact_ids'][0]}, state)['rows']
+    text = ' '.join(cell for row in rows for cell in row)
+    assert 'mpl' not in text and 'example' not in text
+    assert len(set(safe.TOKEN.findall(text))) == 1

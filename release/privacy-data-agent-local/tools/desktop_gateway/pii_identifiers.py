@@ -56,6 +56,27 @@ _RULES = [
     ('birth_date', re.compile(r'(\d{4}[-/年.]\d{1,2}[-/月.]\d{1,2}日?)\s*(?:出生|生(?=[,，。;；\s]|$))'), None),
 ]
 
+# OCR can split a letter-spaced address into fragments; a whole line segment around "@" is then one address.
+_LOOSE_RUN = re.compile(r'[A-Za-z0-9._%+@-]+(?:[ \t]+[A-Za-z0-9._%+@-]+)*')
+_JOINED_EMAIL = re.compile(r'[A-Za-z0-9._%+-]@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]')     # OCR may cut the ending
+_BROKEN_PREFIX = re.compile(r'[ \t][.@]|@[ \t]')
+
+
+def _spaced_emails(clean, found):
+    for run in _LOOSE_RUN.finditer(clean):
+        start, end = run.span()
+        while start < end and clean[start] in ' \t.-': start += 1
+        while end > start and clean[end - 1] in ' \t.-': end -= 1
+        piece = clean[start:end]
+        joined = re.sub(r'[ \t]+', '', piece)
+        if joined == piece or not _JOINED_EMAIL.search(joined): continue
+        inside = [item for item in found if item[0] < end and start < item[1]]
+        # An intact address next to ordinary words stays as it is.
+        if any(item[2] == 'email' for item in inside) and not _BROKEN_PREFIX.search(piece): continue
+        found = [item for item in found if item not in inside] + [(start, end, 'email', joined)]
+    return found
+
+
 _REGION = r'(?:[一-龥]{2,7}?(?:省|自治区|市|区|县|镇|乡|街道|村))'
 _ROOM = r'(?:[一-龥\dA-Za-z-]{0,12}?(?:号楼|室|楼|层|单元|栋|幢|座))*'
 _NAME_LABEL = (r'(?:姓 *名|联系人|负责人|经办人|审批人|申请人|候选人|收件人|签字|签名|员工|(?<![A-Za-z])(?i:name|contact|candidate))'
@@ -116,6 +137,8 @@ def find(text, deep=False, salary=False):
             elif kind == 'phone' and re.match(r'(?:\+?86[ -]?)?1', value): value = re.sub(r'\D', '', value)[-11:]
             elif kind == 'person' and not re.search(r'[A-Za-z]', value): value = value.replace(' ', '')
             found.append((start, end, kind, value))
+    if deep and '@' in clean:
+        found = _spaced_emails(clean, found)
     if deep:
         # The engine may already have replaced part of a labelled address; cover what is left around its tokens.
         for match in re.finditer(r'(?:地址|住址|籍贯|户籍|户口所在地) *[:=]([^\n,，。;；]*\x01[^\n,，。;；]*)', clean):
