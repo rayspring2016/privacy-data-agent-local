@@ -4,7 +4,13 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
-## Gateway 1.4.3 · engine 1.16.0
+## Gateway 1.4.4 · engine 1.16.0
+
+Protection applies to files rather than to the whole conversation: unreleased originals,
+private roots and unnamed business files stay closed, other work proceeds. Commands are
+isolated only while an original is closed. Released originals are read-only and outward sending waits
+while data is in hand. `test_gateway_144_file_protection.py` covers
+the closed routes and what stays open.
 
 Subagent calls follow the parent session's protection scope. Orca paste attachments are
 released only when they hold no identifiers, do not look like personnel or pay data and

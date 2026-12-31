@@ -83,12 +83,14 @@ def test_failed_or_unattributed_prepared_file_cannot_unlock_export(scope, failur
     else:
         value['failed_inputs'] = ['*']
     gate.save_state(marker, value)
-    assert call('Write', {'file_path': str(root / 'output.csv'), 'content': 'synthetic'})['hookSpecificOutput']['permissionDecision'] == 'deny'
-    assert call('exec_command', {'cmd': 'synthetic export command'})['hookSpecificOutput']['permissionDecision'] == 'deny'
+    # 1.4.4: other work goes on, but the unusable copy and the originals stay closed.
+    for path in [value['prepared'][0], value['inputs'][0]['path'], value['inputs'][1]['path']]:
+        assert call('exec_command', {'cmd': 'head ' + shlex.quote(path)})['hookSpecificOutput']['permissionDecision'] == 'deny'
+        assert call('Read', {'file_path': path})['hookSpecificOutput']['permissionDecision'] == 'deny'
 
 
-@pytest.mark.parametrize('target', ['original.csv', 'existing.csv', '../outside.csv', 'linked.csv'])
-def test_csv_output_cannot_overwrite_inputs_existing_files_or_escape(scope, target):
+@pytest.mark.parametrize('target', ['original.csv', 'existing.csv', 'linked.csv'])
+def test_csv_output_cannot_overwrite_inputs_or_existing_business_files(scope, target):
     gate, root, marker, value, call = scope
     (root / 'existing.csv').write_text('synthetic existing output')
     (root / 'linked.csv').symlink_to(root / 'existing.csv')

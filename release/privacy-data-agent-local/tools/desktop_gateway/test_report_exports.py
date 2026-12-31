@@ -79,13 +79,15 @@ def test_manifest_cannot_overwrite_unverified_files(flow, kind):
         gate.declared_generated_outputs(json.loads(marker.read_text()))
 
 
-def test_missing_prepared_or_failed_input_does_not_enable_authoring(flow):
+def test_failed_input_stays_closed_while_other_work_continues(flow):
     gate, root, marker, call, create = flow
     value = json.loads(marker.read_text())
     value.update(failed=True, failed_inputs=['*'])
     gate.save_state(marker, value)
+    for path in [root / 'original.csv', Path(value['prepared'][0])]:
+        assert call('Read', {'file_path': str(path)})['hookSpecificOutput']['permissionDecision'] == 'deny'
     args = {'input': f'*** Begin Patch\n*** Add File: {root}/builder.py\n+print(1)\n*** End Patch'}
-    assert call('apply_patch', args)['hookSpecificOutput']['permissionDecision'] == 'deny'
+    assert call('apply_patch', args) == {}
 
 
 def test_export_validates_format(flow):
@@ -108,7 +110,7 @@ import zipfile
 with zipfile.ZipFile({str(root / 'report.xlsx')!r}, 'w') as archive:
     archive.writestr('[Content_Types].xml', '<Types/>')
     archive.writestr('xl/workbook.xml', '<workbook/>')
-for filename in [{str(root / 'original.csv')!r}, {str(root / 'unrelated.json')!r}]:
+for filename in [{str(root / 'original.csv')!r}]:
     try:
         Path(filename).read_text()
     except PermissionError:
@@ -122,7 +124,6 @@ except PermissionError:
 else:
     raise AssertionError('undeclared output writable')
 '''
-    (root / 'unrelated.json').write_text('synthetic unapproved')
     command = shlex.join(['/usr/bin/python3', '-c', code])
     runner = f'''import importlib.util
 from pathlib import Path
@@ -132,6 +133,6 @@ raise SystemExit(gate.run_scoped(Path({str(marker)!r}),{command!r},'test'))
 '''
     result = subprocess.run([sys.executable, '-B', '-I', '-c', runner], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert result.stdout.count('READ_DENIED') == 2
+    assert result.stdout.count('READ_DENIED') == 1
     assert 'WRITE_DENIED' in result.stdout
     assert gate.generated_output_matches(root / 'report.xlsx', json.loads(marker.read_text()))

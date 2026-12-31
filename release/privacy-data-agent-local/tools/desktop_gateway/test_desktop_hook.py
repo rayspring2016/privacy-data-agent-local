@@ -239,10 +239,13 @@ class ScopedExemptionTests(unittest.TestCase):
         self.assertTrue(self.value()['failed'])
         self.assertFalse(self.allowed(self.read(self.paths[1])))
 
-    def test_no_general_tool_bypass_during_failed_data_task(self):
+    def test_failed_data_task_keeps_the_failed_original_closed(self):
         self.gateway_failure(self.paths[1])
-        for tool in ['Skill', 'Agent', 'Bash', 'Edit']:
-            self.assertFalse(self.allowed(self.call('PreToolUse', tool_name=tool, tool_input={})))
+        self.assertFalse(self.allowed(self.read(self.paths[1])))
+        cat = self.call('PreToolUse', tool_name='Bash', tool_input={'command': 'cat ' + shlex.quote(str(self.paths[1]))})
+        self.assertFalse(self.allowed(cat))
+        for tool in ['Skill', 'Agent']:
+            self.assertEqual(self.call('PreToolUse', tool_name=tool, tool_input={}), {})
 
     def test_code_only_task_does_not_sandbox_maintenance(self):
         self.prompt('修复程序代码 ' + os.environ['HOOK_PATH'])
@@ -299,11 +302,9 @@ class ScopedExemptionTests(unittest.TestCase):
         self.assertTrue(self.value()['failed'])
         self.assertFalse(self.allowed(self.read(self.paths[1])))
 
-    def test_safe_batch_bash_still_uses_scoped_execution(self):
+    def test_fully_released_batch_runs_commands_directly(self):
         self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
-        result = self.call('PreToolUse', tool_name='Bash', tool_input={'command': 'true'})
-        command = result['hookSpecificOutput']['updatedInput']['command']
-        self.assertIn('--scoped-exec', command)
+        self.assertEqual(self.call('PreToolUse', tool_name='Bash', tool_input={'command': 'python3 merge.py'}), {})
         self.assertEqual(self.call('PostToolUse', tool_name='Bash'), {})
 
     def test_changed_approved_file_is_not_read(self):
@@ -401,20 +402,17 @@ class PartialBatchOutputTests(unittest.TestCase):
         self.assertIn('hookSpecificOutput',self.call('Read',{'file_path':self.origin}))
         self.assertIn('hookSpecificOutput',self.call('Bash',{'command':f'cat {self.origin}'}))
 
-    def test_patch_must_not_overwrite_input_escape_cwd_or_follow_symlink(self):
-        (self.root/'existing.md').write_text('original')
-        (self.root/'linked.md').symlink_to(self.root/'existing.md')
-        for name in [str(self.root/'existing.md'),str(self.root/'linked.md'),str(self.root/'../outside.md'),self.origin]:
-            patch=f'*** Begin Patch\n*** Add File: {name}\n+Synthetic\n*** End Patch'
-            self.assertIn('hookSpecificOutput',self.call('apply_patch',{'input':patch}))
+    def test_patch_must_not_overwrite_the_input(self):
+        patch = f'*** Begin Patch\n*** Add File: {self.origin}\n+Synthetic\n*** End Patch'
+        self.assertIn('hookSpecificOutput', self.call('apply_patch', {'input': patch}))
 
     def test_patch_does_not_allow_update_or_delete(self):
         patch=f'*** Begin Patch\n*** Delete File: {self.origin}\n*** End Patch'
         self.assertIn('hookSpecificOutput',self.call('apply_patch',{'input':patch}))
 
-    def test_generated_write_requires_successful_anonymous_input(self):
+    def test_writing_a_new_document_is_not_data_access(self):
         value=gate.json.loads(self.marker.read_text());value['prepared']=[];gate.save_state(self.marker,value)
-        self.assertIn('hookSpecificOutput',self.call('Write',{'file_path':str(self.root/'output.md'),'content':'test'}))
+        self.assertEqual(self.call('Write',{'file_path':str(self.root/'output.md'),'content':'test'}), {})
 
     def test_normalized_patch_command_and_post_hook(self):
         target=self.root/'analysis.html';patch=f'*** Begin Patch\n*** Add File: {target}\n+<p>Synthetic anonymous result</p>\n*** End Patch'

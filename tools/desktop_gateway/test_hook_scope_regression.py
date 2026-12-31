@@ -30,6 +30,13 @@ def flow(tmp_path):
 def denied(r): return r.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny'
 
 
+def confined(r):
+    '''Refused, or rewritten to run where the OS refuses the originals.'''
+    updated = r.get('hookSpecificOutput', {}).get('updatedInput', {})
+    command = updated.get('command', updated.get('cmd', ''))
+    return denied(r) or '--maintenance-exec' in command or '--scoped-exec' in command
+
+
 @pytest.mark.parametrize('release', [
     '这份简历放行，直接读取并分析',
     '{a} 放行，直接读取并分析',
@@ -114,7 +121,7 @@ def test_maintenance_with_positive_business_read_stays_guarded(flow, separator):
     prompt(f'先脱敏读取 {a}'); failed(a)
     prompt('修复 Hook，不读取业务原件' + separator + '分析员工原始数据')
     assert value()['required']
-    assert denied(bash('python -m pytest'))
+    assert confined(bash('python -m pytest'))
 
 
 def test_singular_resume_release_does_not_release_ambiguous_batch(flow):
@@ -251,11 +258,13 @@ def test_scoped_exec_interpreter_is_resolved_not_sys_executable(tmp_path, monkey
 
 def test_exec_command_requires_native_approval(tmp_path):
     gate = load_gate()
-    a = tmp_path / 'a.xlsx'; a.write_text('synthetic')
+    a, b = tmp_path / 'a.xlsx', tmp_path / 'b.xlsx'
+    for path in (a, b): path.write_text('synthetic')
     gate.DISPLAY_MARKER = tmp_path / 'display.json'
     state = tmp_path / 'state'
     ev = lambda kind, **k: gate.hook(dict(hook_event_name=kind, session_id='x', cwd=str(tmp_path), **k), state)
-    ev('UserPromptSubmit', prompt=f'{a} 不需要脱敏，读取并汇总')
+    ev('UserPromptSubmit', prompt=f'先脱敏读取 {a}\n{b}')
+    ev('UserPromptSubmit', prompt=f'{a} 放行')
     out = ev('PreToolUse', tool_name='exec_command', tool_input={'cmd': f'cat {a}', 'prefix_rule': ['cat']})
     updated = out['hookSpecificOutput']['updatedInput']
     assert updated['sandbox_permissions'] == 'require_escalated' and 'prefix_rule' not in updated
@@ -283,12 +292,12 @@ def test_static_code_inspection_is_not_blocked_by_sensitive_task(sensitive_task,
 
 @pytest.mark.parametrize('template', [
     'cat {a}', 'cat {code}; cat {a}', 'cat {code} | head', 'cat {code} > /tmp/x', 'grep -r def {tmp}',
-    'grep -n x {a}', 'head {b}', 'ls {tmp}', 'git diff', 'git show HEAD', 'python -m pytest', 'cat *',
+    'grep -n x {a}', 'head {b}', 'git diff', 'git show HEAD', 'python -m pytest', 'cat *',
     'sed -n "1,5p" {a}', 'git -c core.pager=sh diff --stat', 'grep -f {a} {code}', 'cat $(echo {a})',
 ])
 def test_anything_that_could_reach_the_sensitive_file_stays_blocked(sensitive_task, template):
     a, b, code, tmp, read, bash = sensitive_task
-    assert denied(bash(template.format(a=a, b=b, code=code, tmp=tmp)))
+    assert confined(bash(template.format(a=a, b=b, code=code, tmp=tmp)))
 
 
 def test_reading_a_code_file_is_allowed_but_the_original_is_not(sensitive_task):
@@ -326,15 +335,11 @@ def test_scoped_exec_failure_names_a_safe_reason(tmp_path, monkeypatch, capsys):
     assert str(tmp_path) not in err
 
 
-def test_listing_a_clean_code_directory_is_allowed_but_not_one_with_business_files(sensitive_task):
+def test_listing_names_is_direct_but_reading_the_listed_originals_is_not(sensitive_task):
     a, b, code, tmp, read, bash = sensitive_task
-    clean = tmp / 'src'; clean.mkdir(); (clean / 'mod.py').write_text('x = 1\n')
-    assert not denied(bash(f'ls {clean}'))
-    assert not denied(bash(f'ls -la {clean}'))
-    assert denied(bash(f'ls {tmp}'))                       # holds the in-flight original and another .xlsx
-    (clean / 'other.csv').write_text('synthetic')
-    assert denied(bash(f'ls {clean}'))                     # any business-suffix file keeps it blocked
-    assert denied(bash(f'ls -R {tmp}'))
+    for command in [f'ls {tmp}', f'ls -R {tmp}']:
+        assert bash(command) == {}
+    assert denied(bash(f'cat {a}')) and denied(bash(f'head {b}'))
 
 
 # --- mixed "maintain then analyse" task ------------------------------------------------------
@@ -469,7 +474,9 @@ def test_a_bad_page_request_does_not_lock_the_task(flow, tmp_path, monkeypatch, 
 def test_integrity_failures_on_read_still_stop_the_task(flow, tmp_path, monkeypatch, code):
     ev, name, artifact = _drive(flow, tmp_path, monkeypatch, [code])
     assert denied(ev('PreToolUse', tool_name=name('read_prepared'), tool_input={'artifact_id': artifact}))
-    assert denied(ev('PreToolUse', tool_name='apply_patch', tool_input={'input': diag_patch}))
+    copy = tmp_path / 'home/.local/share/ai-file-privacy/workspace/prepared' / artifact
+    assert denied(ev('PreToolUse', tool_name='Read', tool_input={'file_path': str(copy)}))
+    assert denied(ev('PreToolUse', tool_name='Bash', tool_input={'command': f'head {copy}'}))
 
 
 def test_permission_failure_tells_the_user_to_use_native_approval(tmp_path, monkeypatch, capsys):
@@ -535,11 +542,11 @@ def test_launcher_variants_that_widen_anything_stay_blocked(flow, tmp_path, word
     a, b, out, prompt, read, failed, bash, value = flow
     prompt('先脱敏读取员工表 ' + str(a))
     gate = load_gate()
-    assert denied(codex_exec(tmp_path, gate, launcher(gate, *words)))
+    assert confined(codex_exec(tmp_path, gate, launcher(gate, *words)))
 
 
 @pytest.mark.parametrize('command', [
-    'claude -p hi', 'which claude', 'codex exec hi',
+    'claude -p hi', 'codex exec hi',
     '{launch} ; cat {a}', '{launch} && cat {a}', '{launch} | tee x', '{launch} $(cat {a})',
     '/tmp/evil/python -I {script} launch claude', 'python3 /tmp/safe_files.py launch claude',
 ])
@@ -550,4 +557,4 @@ def test_everything_else_about_claude_is_still_blocked_in_a_sensitive_task(flow,
     import shlex
     script = Path(gate.__file__).resolve().parent / 'safe_files.py'
     text = command.format(launch=launcher(gate, 'launch', 'claude'), a=shlex.quote(str(a)), script=shlex.quote(str(script)))
-    assert denied(codex_exec(tmp_path, gate, text))
+    assert confined(codex_exec(tmp_path, gate, text))

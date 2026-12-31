@@ -9,6 +9,8 @@ import tempfile
 import shlex
 import subprocess
 import stat
+import time
+import glob
 import fcntl
 import fnmatch
 from uuid import uuid4
@@ -37,6 +39,8 @@ PRIVATE_ROOT = Path.home() / '.local/share/ai-file-privacy/local-display'
 DISPLAY_MARKER = Path.home() / '.local/share/ai-file-privacy/private/local-display-active.json'
 LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不得进入 AI；本机私密窗口运行时禁止 AI 电脑控制和截图。仅可分析匿名预览或网关脱敏输出。'
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
+UNOPENED_REASON = ('LOCAL_PRIVACY_REQUIRED：{name} 尚未脱敏或放行。需要读取时先走网关，'
+                   '或单独一行写“完整路径 放行”。')
 NO_FILE_TOOLS = {'ToolSearch', 'AskUserQuestion', 'send_message', 'collaborationsend_message'}
 NATIVE_APPROVAL_PROMPT = ('LOCAL_PRIVACY：本会话有受保护的原件，多数 shell 命令会在隔离环境执行，无法嵌套在 Codex 沙箱内。'
                           '发出这类命令时直接带 sandbox_permissions="require_escalated" 走原生审批，隔离仍然生效；'
@@ -285,7 +289,8 @@ def release_request(text):
     text = re.sub(PATH_PATTERN, ' [input] ', request_text(text), flags=re.I).removesuffix(' 不需要脱敏').strip(' ，,。.!！\n（）()')
     if re.search(r'是否|要不要|需不需要|如果|假如|禁止|不要|不准|请勿|未放行|不放行|除了|除开|除外|例外|以外|之外', text):
         return False
-    target = r'(?:这(?:些|份|几份|\d+份)|本次(?:指定)?|上述|以上|该)?(?:文件|表格|数据|简历|输入)?'
+    target = (r'(?:(?:这|上述|以上)?\s*(?:\d+|[一二两三四五六七八九十])\s*(?:个|份)|这(?:些|份|个|几份|几个)|本次(?:指定)?|上述|以上|该|所有)?'
+              r'(?:的)?(?:文件|表格|数据|简历|输入)?')
     statement = (r'(?:请)?(?:已)?' + target + r'(?:\s*\[input\])*\s*(?:全部|都)?(?:直接)?放行'
                  r'(?:这些|这份|本次|指定|文件|表格|数据|简历|输入|\s|\[input\])*')
     return any(re.fullmatch(statement, clause.strip(' （）()'))
@@ -298,7 +303,8 @@ QUESTION_OR_CONDITION = r'是否|要不要|需不需要|能不能|能否|可不�
 NEGATED_JUDGEMENT = r'不要|(?<![分识级区类特性])别|请勿|不能|不可|不准|禁止|并非|不是|没有|尚未|未经'
 EXCEPTION_WORDS = r'除了|除开|除外|例外|以外|之外'
 # A release stated right after one path applies to that path only.
-TRAILING_RELEASE = (r'\s*[”"」）)]?\s*(?:这个|这份|该)?(?:文件|表格|表)?\s*(?:可以|请)?(?:直接)?'
+TRAILING_RELEASE = (r'\s*[”"」）)]?\s*(?:(?:这|那)?(?:(?:\d+|[两二三四五六七八九十])(?:个|份)|个|份|些|几个|几份)|该)?'
+                    r'(?:的)?(?:文件|表格|表)?\s*(?:都|全部|均)?\s*(?:可以|请)?(?:直接)?'
                     r'(?:放行|(?:' + NO_PRIVACY + r'))(?:吧|了)?'
                     r'(?:\s*(?:请)?(?:直接)?(?:读取|分析|处理)[^，,。；;\n]{0,12})?\s*')
 
@@ -437,6 +443,27 @@ def role(text):
     return max(choices, default=(0, 'unknown'))[1]
 
 
+def releases_all(text):
+    '''A whole clause saying that all of them are released, without naming a count or a file.'''
+    pattern = (r'\s*(?:请)?(?:这些|这几份|它们|以上|上述)?(?:的)?(?:文件|表格|数据|简历)?(?:都|全部|全都)(?:直接)?'
+               r'(?:放行|不(?:需要|需|用)?脱敏|无需脱敏|不要脱敏|不做脱敏)(?:吧|了)?\s*')
+    return any(re.fullmatch(pattern, clause)
+               for clause in re.split(r'[，,。；;！!\n]', text.removesuffix(' 不需要脱敏')))
+
+
+def listed_with(declarations, matches, index):
+    '''Last path of the plain list ("A、B 和 C") that starts at this one.'''
+    end, wrapped = index, False
+    while end + 1 < len(matches):
+        gap = declarations[matches[end].end():matches[end + 1].start()]
+        if not re.fullmatch(r'[\s、和与及跟"\'“”‘’]*(?:以及|还有)?\s*', gap):
+            break
+        wrapped, end = wrapped or '\n' in gap, end + 1
+    # Across lines the words after the list must speak of several, or they belong to the last file alone.
+    plural = r'[^\n，,；;。]*(?:都|全部|(?:两|几|[二三四五六七八九十]|\d+)\s*(?:个|份))'
+    return index if wrapped and not re.match(plural, declarations[matches[end].end():]) else end
+
+
 def task_scope(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return dict(previous)
@@ -466,16 +493,25 @@ def task_scope(prompt, previous):
         return value
     if previous.get('inputs') and re.search(r'是否|要不要|需不需要|如果|假如', text):
         return dict(previous)
-    for match in matches:
+    # "脱敏 A 和 B 放行" asks for A to be anonymised, so the release after B stays with B.
+    listing = not explicit_privacy(text) and not re.search(r'(?<![不未需用要])(?:脱敏|匿名化)\s*\[input\]', text)
+    for index, match in enumerate(matches):
         path = os.path.abspath(unquote(match.group()))
+        last = listed_with(declarations, matches, index) if listing else index
+        closing = matches[last]
+        beyond = matches[last + 1].start() if last + 1 < len(matches) else len(declarations)
+        if any(item['path'] == path and item['role'] in {'safe', 'template'} for item in inputs):
+            continue   # already released earlier in this same message
         prefix = re.split(r'[\n，,；;]', declarations[:match.start()])[-1]
+        # A finished sentence that named a file spoke about that file: its release does not carry over.
+        sentences = re.split(r'(?<=[。！!？?])', prefix)
+        prefix = ''.join(part for part in sentences[:-1] if not re.search(PATH_PATTERN, part, re.I)) + sentences[-1]
         if re.match(r'\s*#{1,6}\s', prefix): prefix = ''
         kind = role(prefix)
         if kind == 'unknown' and len(matches) > 1:
             # A release written after the path ("a.xlsx 不需要脱敏，...另存为 out.xlsx") applies to that
             # path only; the clause is cut at the next path so it cannot spill onto another file.
-            following = next((m.start() for m in matches if m.start() > match.start()), len(declarations))
-            trailing = re.split(r'[\n，,；;]', declarations[match.end():following])[0]
+            trailing = re.split(r'[\n，,；;]', declarations[closing.end():beyond])[0]
             if role(trailing) == 'safe': kind = 'safe'
         if kind == 'unknown' and len(matches) == 1:
             inferred = role(text)
@@ -484,7 +520,7 @@ def task_scope(prompt, previous):
         trailing = re.split(r'[\n，,；;]', declarations[match.end():following])[0]
         prior_item = prior_by_path.get(path)
         if (kind != 'output' and not explicit_privacy(text) and
-                re.fullmatch(TRAILING_RELEASE, re.split(r'[\n，,；;。]', declarations[match.end():following])[0], re.I)):
+                re.fullmatch(TRAILING_RELEASE, re.split(r'[\n，,；;。]', declarations[closing.end():beyond])[0], re.I)):
             kind = 'safe'
             released.add(path)
         # A release that opens a one-file request ("该文件不需要脱敏，读取…员工表 a.csv") covers that file,
@@ -547,7 +583,9 @@ def task_scope(prompt, previous):
     if not matches and prior and not explicit_privacy(text) and role(text) not in {'safe', 'template'} and (
             followup or re.search(r'放行', text) and not release_request(text)):
         return dict(previous)
-    batch = re.search(r'(?:这|上述|以上|刚才的|本次指定的?)\s*([0-9]+|[一二三四五六七八九十两])\s*份', text)
+    batch = (re.search(r'(?:这|上述|以上|刚才的|本次指定的?)\s*([0-9]+|[一二三四五六七八九十两])\s*份', text) or
+             re.search(r'(?<![第0-9一二三四五六七八九十两])([0-9]+|[一二三四五六七八九十两])\s*个'
+                       r'(?=\s*(?:文件|表格|表(?![达现])|简历|附件|都|全部|均|放行|不需要|不用|无需|不脱敏|不要脱敏|不做脱敏))', text))
     discussion = re.search(r'默认|规则|如果|当.*时|文件里|解释|讨论', text)
     maintenance_only = (not required and not matches and
                         re.search(r'修复|维护|调试|修改|检查', text) and
@@ -566,7 +604,7 @@ def task_scope(prompt, previous):
                 if count != len(prior):
                     return dict(previous, confirmation_required=True)
                 selected = {v['path'] for v in prior}
-            elif (release_request(text.removesuffix(' 不需要脱敏')) and
+            elif releases_all(text) or (release_request(text.removesuffix(' 不需要脱敏')) and
                   not re.search(r'这份|该(?:文件|表格|简历)|这(?:个|一份)', text)):
                 selected = {v['path'] for v in prior}
             elif len(pending) == 1:
@@ -713,7 +751,16 @@ def protected_path(path):
     return any(actual == name or actual.startswith(name + '/') for name in names)
 
 
-PATH_KEYS = {'file_path', 'path', 'paths', 'source_path', 'notebook_path', 'filename', 'file'}
+PATH_KEYS = {'file_path', 'path', 'paths', 'source_path', 'notebook_path', 'filename', 'file', 'uri', 'file_uri'}
+# These write what they are given; only their target paths name a location they open.
+AUTHORING_TOOLS = {'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'write_file', 'apply_patch', 'functions.apply_patch'}
+DOCUMENT_TARGETS = {'.md', '.html', '.txt', '.rst'}
+WEB_TOOLS = r'web_?search|web_?fetch|web__run|tavily'
+# MCP tools that hand content to someone else, recognised by their name.
+OUTBOUND_SERVICES = r'dingtalk|feishu|lark|slack|gmail|outlook|mail|wecom|weixin|teams|telegram|discord|notion|github|drive'
+SENDING_WORDS = {'send', 'post', 'publish', 'upload', 'share', 'forward', 'reply', 'invite', 'submit'}
+CHANGING_WORDS = {'create', 'update', 'add', 'insert', 'write', 'append', 'import', 'set', 'edit', 'delete', 'remove',
+                  'move', 'copy'}
 COMMAND_KEYS = {'', 'input', 'command', 'cmd', 'code', 'chars', 'script'}
 SCREEN_TOOLS = r'cua|computer|browser|node_repl|screen|capture|chrome|playwright|preview_'
 SCREEN_COMMANDS = r'\b(?:screencapture|screenshot|cliclick|osascript|capture_screen_context)\b'
@@ -749,9 +796,12 @@ def path_references(args):
             for word in re.split(r'[\s=<>|;&(),\'"`]+', text):
                 yield 'content', word
         elif key in PATH_KEYS:
-            yield 'path', text
-            yield 'path', unquote(text)
+            yield 'path', re.sub(r'^file://', '', text)
+            yield 'path', unquote(re.sub(r'^file://', '', text))
         else:
+            if key not in COMMAND_KEYS and '\n' not in text and (
+                    text.startswith(('file://', '/', '~/')) or Path(text).suffix.lower() in BUSINESS_SUFFIXES):
+                yield 'path', unquote(re.sub(r'^file://', '', text))
             command = key in COMMAND_KEYS
             words = []
             for variant in dict.fromkeys([expand_home(text), expand_home(unquote(text))]):
@@ -798,12 +848,18 @@ def released_originals(value):
     return {v['path'] for v in value.get('inputs', []) if v['role'] in {'safe', 'template'}}
 
 
+def brace_expansions(word, most=64):
+    '''The shell expands {a,b} before it globs; spell out the same names.'''
+    found = re.search(r'\{([^{}]*,[^{}]*)\}', word)
+    if not found:
+        return [word]
+    head, tail = word[:found.start()], word[found.end():]
+    return [name for part in found.group(1).split(',') for name in brace_expansions(head + part + tail, most)][:most]
+
+
 def references_protected_original(tool, args, value, cwd):
     """Originals left unreleased by an earlier task stay closed to file tools and shell commands."""
-    originals = set(value.get('protected_inputs', [])) - released_originals(value)
-    if value.get('required'):
-        # Inputs of the running guarded task are already handled by the gateway and scoped paths.
-        originals -= {v['path'] for v in value.get('inputs', [])}
+    originals = maintenance_originals(value)
     if not originals:
         return False
     real = {os.path.realpath(path).casefold() for path in originals}
@@ -845,7 +901,9 @@ def references_protected_original(tool, args, value, cwd):
             words = shlex.split(expand_home(text))
         except ValueError:
             words = text.split()
-        for word in words:
+        for word in [name for word in words for name in brace_expansions(word)]:
+            if real & {os.path.realpath(c).casefold() for c in path_candidates(word, bases)}:
+                return True
             if re.search(r'[*?\[]', word):
                 for candidate in path_candidates(word, bases):
                     pattern = os.path.join(os.path.realpath(os.path.dirname(candidate)), os.path.basename(candidate))
@@ -873,11 +931,34 @@ def references_protected_original(tool, args, value, cwd):
     return False
 
 
+def location_inputs(tool, tool_input):
+    '''Drop text that only mentions a path: document bodies and search patterns.'''
+    if not isinstance(tool_input, dict):
+        return tool_input
+    if tool in {'Write', 'Edit', 'MultiEdit', 'write_file'}:
+        target = tool_input.get('file_path', tool_input.get('path', ''))
+        if isinstance(target, str) and Path(target).suffix.lower() in DOCUMENT_TARGETS:
+            return {key: value for key, value in tool_input.items() if key in PATH_KEYS}
+    if tool in {'Grep', 'grep_search'}:
+        return {key: value for key, value in tool_input.items() if key != 'pattern'}
+    command = tool_input.get('command', tool_input.get('cmd'))
+    if tool in SHELL_TOOLS and isinstance(command, str) and not SHELL_META.search(command):
+        try:
+            words = shlex.split(command)
+        except ValueError:
+            return tool_input
+        files = grep_operands(words[1:]) if words[:1] == ['grep'] else None
+        if files:
+            key = 'command' if 'command' in tool_input else 'cmd'
+            return dict(tool_input, **{key: shlex.join(['grep', *files])})
+    return tool_input
+
+
 def private_display_denied(event):
     tool = event.get('tool_name', '')
     if tool in TOOLS:
         return False
-    tool_input = event.get('tool_input', {})
+    tool_input = location_inputs(tool, event.get('tool_input', {}))
     args = unquote(json.dumps(tool_input, ensure_ascii=False))
     if any(protected_path(match.group()) for match in re.finditer(PATH_PATTERN, args, re.I)):
         return True
@@ -896,27 +977,6 @@ def private_display_denied(event):
         return True
     return any(re.search(SCREEN_COMMANDS, text, re.I) for key, text in string_values(tool_input)
                if key in COMMAND_KEYS and not text.lstrip().startswith('*** Begin Patch'))
-
-
-def markdown_reference(path):
-    return (Path(path).suffix.casefold() == '.md' and path.is_file() and
-            str(path.resolve()).casefold().startswith((str(Path.home() / '.codex/skills').casefold() + '/',
-                                                        str(Path.home() / '.agents/skills').casefold() + '/')))
-
-
-def markdown_reference_read(tool, args):
-    if tool != 'Read':
-        return False
-    requested = args.get('file_path', args.get('path', ''))
-    return isinstance(requested, str) and markdown_reference(Path(requested))
-
-
-def markdown_reference_cat(command):
-    try:
-        parts = shlex.split(command) if isinstance(command, str) else []
-    except ValueError:
-        return False
-    return len(parts) == 2 and parts[0] == 'cat' and markdown_reference(Path(parts[1]))
 
 
 def available_prepared(value):
@@ -983,8 +1043,21 @@ def run_isolated(safe, policy_path, command, env, cwd, temporary):
     return result.returncode, started.exists()
 
 
-def run_scoped(marker, command, revision):
-    """Run arbitrary authoring code with only this task's approved files visible."""
+def isolation(safe, task, temporary, filesystem):
+    '''Write the sandbox policy (no network) and give the child a throwaway HOME.'''
+    policy = safe.sandbox_settings(task, 'analysis', network=False)
+    policy['filesystem'] = filesystem
+    policy_path = Path(temporary) / 'policy.json'; policy_path.write_text(json.dumps(policy))
+    env = safe.clean_environment(task, 'analysis')
+    env.update({'HOME': temporary, 'CODEX_HOME': temporary + '/.codex', 'CLAUDE_CONFIG_DIR': temporary + '/.claude',
+                'TMPDIR': temporary, 'PYTHONNOUSERSITE': '1', 'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'})
+    return policy_path, env
+
+
+def run_scoped(marker, command, revision, cwd=None):
+    """Run in the working directory with private state and unreleased originals refused by the OS.
+
+    Adds the pinned snapshots of approved inputs and registers the declared outputs."""
     import importlib.util
     root = Path(__file__).resolve().parent
     sys.path.insert(0, str(root))
@@ -997,23 +1070,24 @@ def run_scoped(marker, command, revision):
     task = marker.parent / 'tasks' / marker.stem
     for path in [task, *task.parents]:
         if path.is_symlink(): raise ValueError('LINKED_TASK_DIRECTORY')
-    safe.init_state(task)
-    home = task / 'clients' / 'analysis'
-    for name in ['', 'tmp', '.codex', '.claude']:
-        (home / name).mkdir(parents=True, exist_ok=True, mode=0o700)
-    policy = safe.sandbox_settings(task, 'analysis', network=False)
-    fs = policy['filesystem']
-    for name in ['prepared', 'reports']:
-        fs['allowRead'].remove(str(task / 'workspace' / name))
-    fs['allowWrite'] = [str(home)]
-    fs['allowRead'] += [str(home), str(Path.home() / '.cache/codex-runtimes/codex-primary-runtime/dependencies')]
-    # macOS shell selection and /usr/bin/python3 use these public runtime paths.
-    fs['allowRead'] += ['/private/var/select', '/Library/Developer/CommandLineTools']
+    work = None
+    if cwd is not None:
+        if not os.path.isabs(cwd) or not os.path.isdir(cwd): raise ValueError('UNSAFE_WORKDIR')
+        work = os.path.realpath(cwd)
+        if work == '/' or protected_path(work): raise ValueError('UNSAFE_WORKDIR')
+    originals = maintenance_originals(value)
+    for original in originals:
+        # A second hard link would be an undenied name for the same bytes.
+        if os.path.isfile(original) and os.stat(original).st_nlink != 1:
+            raise ValueError('UNSAFE_PROTECTED_INPUT')
+    denied = sandbox_deny_paths([*private_roots(), marker.parent, *originals, *nearby_unopened_files(value, work)])
+    fs = {'denyRead': denied, 'allowRead': [], 'allowWrite': [], 'denyWrite': list(denied)}
     aliases = {}
     for path in sorted(scoped_files(value), key=len, reverse=True):
         identity, digest = pinned_identity(value, path)
         snapshot = freeze_input(path, task / 'snapshots', identity, digest)
         fs['allowRead'].append(str(snapshot)); fs['denyWrite'].append(str(snapshot))
+        fs['denyWrite'] += sandbox_deny_paths([path])   # an approved input is never written over
         aliases[path] = str(snapshot)
         for literal in {path, json.dumps(path, ensure_ascii=True)[1:-1]}:
             command = command.replace(literal, str(snapshot))
@@ -1038,12 +1112,12 @@ def run_scoped(marker, command, revision):
             fs['allowWrite'].append(str(output.parent)[:-1] + '[' + str(output.parent)[-1] + ']')
     # macOS Unix-domain sockets cannot use the long session-state path.
     with tempfile.TemporaryDirectory(prefix='aie-', dir='/private/tmp') as temporary:
-        fs['allowRead'].append(temporary); fs['allowWrite'].append(temporary)
-        policy_path = Path(temporary) / 'policy.json'; policy_path.write_text(json.dumps(policy))
-        env = safe.clean_environment(task, 'analysis')
-        env.update({'AI_FILE_INPUTS': json.dumps(aliases), 'TMPDIR': temporary, 'PYTHONNOUSERSITE': '1',
-                    'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'})
-        returncode, started = run_isolated(safe, policy_path, command, env, home, temporary)
+        fs['allowWrite'].append(temporary)
+        if work and not re.search(r'[*?\[\]]', work):
+            fs['allowWrite'].append(work)
+        policy_path, env = isolation(safe, task, temporary, fs)
+        env['AI_FILE_INPUTS'] = json.dumps(aliases)
+        returncode, started = run_isolated(safe, policy_path, command, env, work or temporary, temporary)
         succeeded = returncode == 0
         # A failed command registers nothing; whatever it left on disk stays there, unverified.
         created = {name for name in fresh if succeeded and Path(name).is_file() and not Path(name).is_symlink()
@@ -1077,9 +1151,22 @@ def run_scoped(marker, command, revision):
 SHELL_TOOLS = {'Bash', 'exec_command', 'functions.exec_command'}
 
 
+def unapproved_outputs(value):
+    """A business file that already existed when it was named as an output grants neither read nor overwrite."""
+    since, found = value.get('task_started'), set()
+    for path in value.get('outputs', []):
+        if (Path(path).suffix.lower() in BUSINESS_SUFFIXES - {'.txt'} and os.path.isfile(path)
+                and not generated_output_matches(Path(path), value)):
+            born = getattr(os.stat(path), 'st_birthtime', None)
+            if since is None or born is None or born < since:
+                found.add(path)
+    return found
+
+
 def maintenance_originals(value):
-    """Originals that earlier tasks of this session protected and the user has not released."""
-    return (set(value.get('protected_inputs', [])) | unreleased_originals(value)) - released_originals(value)
+    """Originals that are closed to every tool: protected, unreleased or never approved."""
+    originals = set(value.get('protected_inputs', [])) | unreleased_originals(value) | unapproved_outputs(value)
+    return originals - released_originals(value)
 
 
 def sandbox_deny_paths(paths):
@@ -1137,23 +1224,17 @@ def run_maintenance(marker, command, revision, cwd):
             raise ValueError('UNSAFE_PROTECTED_INPUT')
     denied = sandbox_deny_paths([*private_roots(), marker.parent, *originals])
     with tempfile.TemporaryDirectory(prefix='aim-', dir='/private/tmp') as temporary:
-        policy = safe.sandbox_settings(task, 'analysis', network=False)
         # Default-readable areas stay readable; allowRead stays empty because it would override denyRead.
         writable = [temporary] + ([] if re.search(r'[*?\[\]]', work) else [work])
-        policy['filesystem'] = {'denyRead': denied, 'allowRead': [], 'allowWrite': writable, 'denyWrite': denied}
-        policy_path = Path(temporary) / 'policy.json'; policy_path.write_text(json.dumps(policy))
-        env = safe.clean_environment(task, 'analysis')
-        env.update({'HOME': temporary, 'CODEX_HOME': temporary + '/.codex', 'CLAUDE_CONFIG_DIR': temporary + '/.claude',
-                    'TMPDIR': temporary, 'PYTHONNOUSERSITE': '1',
-                    'DEVELOPER_DIR': '/Library/Developer/CommandLineTools'})
+        policy_path, env = isolation(safe, task, temporary,
+                                     {'denyRead': denied, 'allowRead': [], 'allowWrite': writable, 'denyWrite': denied})
         returncode, started = run_isolated(safe, policy_path, command, env, work, temporary)
     if returncode:
         print(EXIT_NOTE.format(code=returncode) if started else SANDBOX_START_FAILED, file=sys.stderr)
     return returncode
 
 
-ISOLATION_HINT = ('提示：受控环境只能读取本次已批准文件；命令中请直接写该文件的绝对路径（会自动替换为批准的快照），'
-                  '不要用相对路径、cd 或变量拼接。读取未批准文件仍会被拒绝。')
+ISOLATION_HINT = '提示：受控环境不能读取私密目录和未放行原件，也没有网络。批准文件请直接写绝对路径（会自动替换为批准的快照）。'
 NATIVE_APPROVAL_HINT = '提示：外层权限不足。请通过客户端原生审批（require_escalated）重试同一条受控命令；内层文件隔离保持开启，不得关闭。'
 
 CODE_SUFFIXES = {'.py', '.js', '.mjs', '.ts', '.sh', '.toml', '.yaml', '.yml', '.cfg', '.ini', '.md', '.html', '.css'}
@@ -1327,6 +1408,272 @@ def trusted_claude_launcher(tool, args):
     if len(words) < index + 3 or os.path.realpath(words[index]) != str(script) or words[index + 1:index + 3] != ['launch', 'claude']:
         return False
     return not any(w.startswith('-') and w.split('=')[0].lower() in CLAUDE_WIDENING_FLAGS for w in words[index + 3:])
+
+
+def harmless_command(command):
+    '''Commands that list names or print metadata: they open no file content and run no repository program.'''
+    unquoted = re.sub(r'\'[^\']*\'|"[^"$`\\]*"', ' Q ', command)
+    if SHELL_META.search(unquoted):
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    name, rest = words[0], words[1:]
+    if name in {'ls', 'pwd', 'whoami', 'which', 'echo'}:
+        return True
+    if name == 'date':
+        return all(word.startswith(('+', '-u', '-I')) for word in rest)
+    if name == 'find':
+        return not any(word in {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fls'} or word.startswith('-fprint')
+                       for word in rest)
+    if name == 'git' and rest:
+        # status and diff refresh the index and may start fsmonitor or filter programs; these do not.
+        if rest[0] == 'log':
+            return all(re.fullmatch(r'--oneline|--all|--graph|--decorate|-\d+|-n\d*|\d+|--format=.*|--pretty=.*', word)
+                       for word in rest[1:])
+        if rest[0] == 'branch':
+            return all(word in {'--show-current', '-a', '-v', '-vv', '-r', '--list'} for word in rest[1:])
+        if rest[0] == 'rev-parse':
+            return all(re.fullmatch(r'HEAD|--short|--abbrev-ref|--show-toplevel|--is-inside-work-tree', word)
+                       for word in rest[1:])
+    return False
+
+
+def produced_during_task(path, value, cwd):
+    '''A file that appeared under the working directory after the task began is its own output.'''
+    try:
+        status = os.stat(path)
+        born, since = getattr(status, 'st_birthtime', None), value.get('task_started')
+        if born is None or since is None or born < since:
+            return False
+        real = os.path.realpath(path)
+        # The gateway's own files are judged by their published state, never by their age.
+        if real.startswith(os.path.realpath(STATE.parent.parent) + '/'):
+            return False
+        roots = [os.path.realpath(cwd)] if isinstance(cwd, str) and cwd else []
+        return any(real.startswith(root.rstrip('/') + '/') for root in [*roots, '/private/tmp'])
+    except OSError:
+        return False
+
+
+def referenced_files(tool, args, cwd):
+    '''Existing files a call names as locations; text that is only written somewhere is not one.'''
+    authoring = tool in AUTHORING_TOOLS or any(text.lstrip().startswith('*** Begin Patch')
+                                               for _, text in string_values(args))
+    bases = working_directories(args, cwd)
+    for kind, word in path_references(args):
+        if kind == 'content' or authoring and kind != 'path':
+            continue
+        for candidate in [c for name in brace_expansions(word) for c in path_candidates(name, bases)]:
+            matches = glob.glob(candidate, recursive=True)[:200] if re.search(r'[*?\[]', candidate) else [candidate]
+            for match in matches:
+                if os.path.isfile(match):
+                    yield match
+
+
+def unopened_checker(value, cwd):
+    '''Tells whether an existing spreadsheet or document is one nobody named or approved for this task.'''
+    spelled = lambda paths: {os.path.realpath(p).casefold() for p in paths}
+    # scoped_files holds only approved inputs and intact anonymised copies; a failed copy is not among them.
+    opened = spelled([*scoped_files(value), *released_originals(value)])
+    closed, outputs = spelled(maintenance_originals(value)), spelled(value.get('outputs', []))
+
+    def unopened(path):
+        if Path(path).suffix.lower() not in BUSINESS_SUFFIXES - {'.txt'}:
+            return False
+        real = os.path.realpath(path)
+        if real.casefold() in closed:
+            return True      # registered as an original: never counts as this task's own output
+        if real.casefold() in opened or generated_output_matches(Path(os.path.abspath(path)), value):
+            return False
+        # A declared output counts anywhere once the task has written it; others only under the working directory.
+        folder = os.path.dirname(real) if real.casefold() in outputs else cwd
+        return not produced_during_task(path, value, folder)
+    return unopened
+
+
+def unopened_business_file(tool, args, value, cwd):
+    '''During a data task, a spreadsheet or document nobody named or approved stays closed.'''
+    unopened = unopened_checker(value, cwd)
+    return next((path for path in referenced_files(tool, args, cwd) if unopened(path)), None)
+
+
+def nearby_unopened_files(value, cwd, limit=4000, most=200):
+    '''Unapproved documents beside the inputs and in the working directory, for the OS to refuse as well.
+
+    A script can find files without naming them, so naming checks alone do not cover these. The list is capped
+    because the whole policy travels on the command line; inputs' folders and newer files come first.'''
+    unopened, found, seen = unopened_checker(value, cwd), {}, 0
+    beside = {os.path.dirname(item['path']) for item in value.get('inputs', [])}
+    roots = [*[(folder, False, 0) for folder in sorted(beside)], *([(cwd, True, 1)] if cwd else [])]
+    for root, deep, rank in roots:
+        for folder, names, files in os.walk(root):
+            names[:] = [n for n in names if deep and not n.startswith('.') and n not in {'node_modules', 'Library'}]
+            for name in files:
+                seen += 1
+                path = os.path.join(folder, name)
+                if path not in found and unopened(path) and os.path.isfile(path):
+                    found[path] = (rank, -os.stat(path).st_mtime)
+            if seen >= limit:
+                break
+    return sorted(found, key=found.get)[:most]
+
+
+def runs_unconfined_code(tool, args):
+    '''Screen, REPL and command tools outside the shell: nothing here can confine what they read.'''
+    if re.search(SCREEN_TOOLS, tool, re.I) or tool in {'Monitor', 'write_stdin', 'functions.write_stdin'}:
+        return True
+    return (tool not in SHELL_TOOLS | AUTHORING_TOOLS and isinstance(args, dict)
+            and any(key in args for key in ('command', 'cmd', 'code', 'script'))
+            and not any(text.lstrip().startswith('*** Begin Patch') for _, text in string_values(args)))
+
+
+def searches_unopened_table(tool, args, value, cwd, limit=2000):
+    '''A content search over a folder reads every text table in it, named or not.'''
+    if tool not in {'Grep', 'grep_search'} or not isinstance(args, dict):
+        return None
+    unopened, pattern, seen = unopened_checker(value, cwd), args.get('glob'), 0
+    for folder, names, files in os.walk(canonical_path(args.get('path') or '.', cwd)):
+        names[:] = [n for n in names if not n.startswith('.') and n != 'node_modules']
+        for name in files:
+            seen += 1
+            wanted = not isinstance(pattern, str) or '{' in pattern or fnmatch.fnmatch(name, pattern)
+            if Path(name).suffix.lower() in {'.csv', '.tsv'} and wanted and unopened(os.path.join(folder, name)):
+                return os.path.join(folder, name)
+        if seen >= limit:
+            break
+    return None
+
+
+def sends_outward(tool):
+    if tool == 'Artifact':
+        return True
+    if not tool.startswith('mcp__') or tool.startswith('mcp__local_privacy__'):
+        return False
+    words = {word.lower() for word in re.split(r'[_.\-]+|(?<=[a-z0-9])(?=[A-Z])', tool[5:])}
+    return bool(words & SENDING_WORDS or words & CHANGING_WORDS and re.search(OUTBOUND_SERVICES, tool[5:], re.I))
+
+
+def shell_overwrites_input(args, value, cwd, command=None):
+    '''Visible writes over an input of the task. A script file's own writes cannot be seen here.'''
+    command = args.get('command', args.get('cmd')) if command is None else command
+    inputs = {os.path.realpath(item['path']).casefold() for item in value.get('inputs', []) if item['role'] != 'code'}
+    if not inputs or not isinstance(command, str):
+        return None
+    bases = working_directories(args, cwd)
+
+    def hit(word):
+        for name in brace_expansions(word):
+            for candidate in path_candidates(name, bases):
+                for match in (glob.glob(candidate) if re.search(r'[*?\[]', candidate) else [candidate]):
+                    if os.path.realpath(match).casefold() in inputs:
+                        return match
+        return None
+
+    for line in command.splitlines():
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            tokens = line.split()
+        segment = []
+        for token in [*tokens, ';']:
+            if token and set(token) <= set(';|&()') and token not in {'&>', '>|'}:
+                targets, words, redirected = [], [], False
+                for word in segment:
+                    if word and set(word) <= set('<>&|') and set(word) & set('<>'):
+                        redirected = '>' in word
+                    elif redirected:
+                        targets.append(word)
+                        redirected = False
+                    else:
+                        words.append(word)
+                while words and (re.match(r'\w+=', words[0]) or words[0] in {'sudo', 'env', 'command', 'nohup', 'time'}):
+                    words.pop(0)
+                if words:
+                    name, rest = os.path.basename(words[0]), [w for w in words[1:] if not w.startswith('-')]
+                    if name in {'rm', 'mv', 'truncate', 'shred', 'unlink', 'tee'}:
+                        targets += rest
+                    elif name in {'cp', 'ln', 'install', 'rsync', 'ditto'} and rest:
+                        targets.append(rest[-1])
+                    elif name == 'sed' and any(w.startswith(('-i', '--in-place')) for w in words[1:]):
+                        targets += rest
+                    elif name == 'dd':
+                        targets += [w[3:] for w in words[1:] if w.startswith('of=')]
+                    elif name in {'sh', 'bash', 'zsh'}:
+                        for position, word in enumerate(words[:-1]):
+                            if re.fullmatch(r'-[a-z]*c', word):
+                                if found := shell_overwrites_input(args, value, cwd, words[position + 1]):
+                                    return found
+                for target in targets:
+                    if found := hit(target):
+                        return found
+                segment = []
+            else:
+                segment.append(token)
+    literal = r'["\']([^"\'\n]+)["\']'
+    for pattern in (r'open\(\s*' + literal + r'\s*,\s*(?:mode\s*=\s*)?["\'](?:[wax]|r\+)',
+                    r'(?:save|to_excel|to_csv|to_json|remove|unlink|rename|replace|rmtree)\(\s*(?:[^()]*?,\s*)?' + literal,
+                    r'(?:copy\w*|move)\([^()]*,\s*' + literal,
+                    r'Path\(\s*' + literal + r'\s*\)\s*\.\s*(?:write_text|write_bytes|unlink|rename|replace)'):
+        for match in re.finditer(pattern, command):
+            if found := hit(match.group(1)):
+                return found
+    return None
+
+
+def writes_to_input(tool, args, value, cwd):
+    '''Writing tools never overwrite an input of the task; program code the user handed over is editable.'''
+    if tool not in AUTHORING_TOOLS and not any(text.lstrip().startswith('*** Begin Patch')
+                                               for _, text in string_values(args)):
+        return None
+    inputs = {os.path.realpath(item['path']).casefold() for item in value.get('inputs', []) if item['role'] != 'code'}
+    for path in referenced_files(tool, args, cwd):
+        if os.path.realpath(path).casefold() in inputs:
+            return path
+    return None
+
+
+def foreign_tool_output(tool, args, event):
+    '''Saved outputs of another session were never released to this one.'''
+    requested = args.get('file_path', args.get('path', '')) if tool == 'Read' and isinstance(args, dict) else ''
+    return (isinstance(requested, str) and '/.claude/projects/' in requested and '/tool-results/' in requested
+            and not own_tool_output(event, requested))
+
+
+def changed_approved_input(tool, args, value, cwd):
+    '''A release covers the bytes the user approved, not whatever later took their place.'''
+    pinned = {os.path.realpath(item['path']).casefold(): item['identity']
+              for item in value.get('inputs', []) if item['role'] in {'safe', 'template'} and item.get('identity')}
+    for path in referenced_files(tool, args, cwd):
+        identity = pinned.get(os.path.realpath(path).casefold())
+        if identity:
+            status = os.stat(path)
+            if [status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns] != identity:
+                return path
+    return None
+
+
+def scoped_rewrite(event, tool, args, value, marker):
+    command = args.get('command', args.get('cmd'))
+    cwd = event.get('cwd') if isinstance(event.get('cwd'), str) and event.get('cwd') else os.getcwd()
+    if isinstance(args.get('workdir'), str) and args['workdir']:
+        cwd = os.path.join(cwd, os.path.expanduser(args['workdir']))
+    runner = shlex.join([privacy_python(), '-I', str(Path(__file__).resolve()), '--scoped-exec', str(marker),
+                         command, value['revision'], cwd])
+    updated = dict(args); updated['command' if tool == 'Bash' else 'cmd'] = runner
+    for key in ('command', 'cmd'):
+        if key in updated: updated[key] = runner
+    if tool != 'Bash':
+        # Native approval for the scoped launch; file isolation inside stays on.
+        updated['sandbox_permissions'] = 'require_escalated'
+        updated['justification'] = '是否允许启动本次受控执行？私密目录和未放行原件保持隔离，不开放网络。'
+        updated.pop('prefix_rule', None)
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow', 'updatedInput': updated}}
 
 
 def pinned_identity(value, path):
@@ -1634,6 +1981,9 @@ def _hook(event, state):
         if generated: value['generated_outputs'] = generated
         if hold: value['paste_hold'] = sorted(hold)
         if previous.get('native_approval_hint'): value['native_approval_hint'] = True
+        # Files newer than the start of the data task count as its outputs; follow-ups keep that start.
+        ongoing = previous.get('required') or previous.get('inputs')
+        value['task_started'] = ongoing and previous.get('task_started') or time.time()
         value['protected_inputs'] = sorted((carried | unreleased_originals(value)) - released_originals(value))
         value['turn_id'] = event.get('turn_id')
         value['revision'] = uuid4().hex
@@ -1669,6 +2019,8 @@ def _hook(event, state):
             return {}   # none of these reads local files
         if kind == 'PreToolUse' and tool not in TOOLS and references_protected_original(
                 tool, args, value, event.get('cwd')):
+            if value.get('confirmation_required') or any(v['role'] == 'unknown' for v in value.get('inputs', [])):
+                return deny('INPUT_ROLE_REQUIRED：请只确认待读取文件是空白模板、无需脱敏／已脱敏数据，还是敏感原始输入。')
             return deny(blocked_reason(value, maintenance_originals(value)))
         if tool == 'Read' and isinstance(args, dict) and own_tool_output(event, args.get('file_path', args.get('path'))):
             return {}
@@ -1741,78 +2093,75 @@ def _hook(event, state):
                            justification='是否允许调用本机隐私处理程序？仅处理本次已核验文件，实名内容和映射不进入AI；只返回受保护文件位置或匿名角色信息。')
             updated.pop('prefix_rule', None)
             return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
-        if guarded:
-            if anonymous_output(event, value, marker):
+        if trusted_claude_launcher(tool, args):
+            if not guarded or kind == 'PostToolUse' or tool == 'Bash':
                 return {}
-            if download_controls_only(tool, args):
+            updated = dict(args)      # command unchanged; the client's native approval lets the inner sandbox start
+            updated['sandbox_permissions'] = 'require_escalated'
+            updated['justification'] = '是否允许启动受控 Claude？它在独立文件隔离中运行，只能读取已脱敏产物。'
+            updated.pop('prefix_rule', None)
+            return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
+        if anonymous_output(event, value, marker):
+            return {}
+        if kind == 'PostToolUse':
+            # A declared write that did not produce the declared bytes is reported, and stays unregistered.
+            pending = value.get('pending_outputs', {})
+            if guarded and pending and any(os.path.abspath(path) in pending
+                                           for path in referenced_files(tool, args, event.get('cwd'))):
+                return block(event)
+            return {}
+        closed = maintenance_originals(value)
+        if not guarded and not closed:
+            return {}
+        cwd = event.get('cwd')
+        unreadable = lambda path: deny(UNOPENED_REASON.format(name=Path(path).name))
+        if guarded and (found := writes_to_input(tool, args, value, cwd) or
+                        tool in SHELL_TOOLS and isinstance(args, dict) and shell_overwrites_input(args, value, cwd)):
+            return deny(f'LOCAL_PRIVACY_REQUIRED：{Path(found).name} 是本任务的原件，只读；请写到新文件。')
+        if tool in SHELL_TOOLS:
+            command = args.get('command', args.get('cmd')) if isinstance(args, dict) else None
+            if not isinstance(command, str):
+                return block(event)
+            if command.strip() in {'true', ':'} or harmless_command(command):
                 return {}
-            if kind == 'PreToolUse' and static_code_inspection(tool, args, value, event.get('cwd')):
-                # Even git metadata commands can execute repository fsmonitor/filter programs.
-                command = args.get('command', args.get('cmd'))
-                if tool in SHELL_TOOLS and shlex.split(command)[0] == 'git':
-                    return maintenance_rewrite(event, tool, args, value, marker)
+            inspection = static_code_inspection(tool, args, value, cwd)
+            if inspection and shlex.split(command)[0] != 'git':
                 return {}
-            if trusted_claude_launcher(tool, args):
-                if kind == 'PostToolUse' or tool == 'Bash':
-                    return {}
-                updated = dict(args)      # command unchanged; the client's native approval lets the inner sandbox start
-                updated['sandbox_permissions'] = 'require_escalated'
-                updated['justification'] = '是否允许启动受控 Claude？它在独立文件隔离中运行，只能读取已脱敏产物。'
-                updated.pop('prefix_rule', None)
-                return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
-            if tool in {'AskUserQuestion', 'request_user_input', 'request_user_input_async', 'update_plan',
-                        'mcp__ccd_turn__update_plan', 'mcp__ccd_turn__wrap_up', 'mcp__ccd_session__mark_chapter',
-                        'mcp__codex_app__update_running_summary', 'mcp__codex_app__set_thread_title'}:
-                return {}
-            if tool in {'Bash', 'exec_command', 'functions.exec_command'}:
-                command = args.get('command', args.get('cmd'))
-                if markdown_reference_cat(command): return {}
-            if tool in {'Bash', 'exec_command', 'functions.exec_command'} and scoped_files(value):
-                if kind == 'PostToolUse': return {}
-                command = args.get('command', args.get('cmd'))
-                if not isinstance(command, str): return block(event)
-                runner = shlex.join([privacy_python(), '-I',
-                                     str(Path(__file__).resolve()), '--scoped-exec', str(marker),
-                                     command, value['revision']])
-                updated = dict(args); updated['command' if tool == 'Bash' else 'cmd'] = runner
-                for key in ('command', 'cmd'):
-                    if key in updated: updated[key] = runner
-                if tool in {'exec_command', 'functions.exec_command'}:
-                    # Native approval for the scoped launch; file isolation inside stays on.
-                    updated['sandbox_permissions'] = 'require_escalated'
-                    updated['justification'] = '是否允许启动本次受控执行？文件隔离保持开启，仅可读取本次批准输入并写入声明输出。'
-                    updated.pop('prefix_rule', None)
-                return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
-            if kind == 'PreToolUse' and tool == 'Read':
-                requested = args.get('file_path', args.get('path', ''))
-                if markdown_reference_read(tool, args): return {}
-                if requested and (os.path.abspath(requested) in scoped_files(value) or generated_output_matches(Path(requested), value)):
-                    identity, digest = pinned_identity(value, requested)
-                    snapshot = freeze_input(requested, state / 'tasks' / marker.stem / 'snapshots', identity, digest)
-                    updated = dict(args); updated['file_path' if 'file_path' in args else 'path'] = str(snapshot)
-                    return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
-            if kind == 'PostToolUse' and tool == 'Read':
-                path = args.get('file_path', args.get('path', ''))
-                if path and Path(path).parent == state / 'tasks' / marker.stem / 'snapshots': return {}
-            if value.get('confirmation_required') or any(v['role'] == 'unknown' for v in value.get('inputs', [])):
-                output = block(event)
-                reason = 'INPUT_ROLE_REQUIRED：请只确认待读取文件是空白模板、无需脱敏／已脱敏数据，还是敏感原始输入。'
-                if kind == 'PreToolUse': output['hookSpecificOutput']['permissionDecisionReason'] = reason
-                else: output['reason'] = reason
-                return output
-            return block(event, blocked_reason(value, unreleased_originals(value)))
-        if (not guarded and kind == 'PreToolUse' and tool in SHELL_TOOLS and maintenance_originals(value)
-                and isinstance(args, dict) and not trusted_claude_launcher(tool, args)):
-            # These exact shell no-ops inspect no files and need no sandbox process.
-            command = args.get('command', args.get('cmd', ''))
-            if command.strip() in {'true', ':'}:
-                return {}
-            # Reading plain code files needs no sandbox; git still does (repository fsmonitor programs).
-            if static_code_inspection(tool, args, value, event.get('cwd')) and shlex.split(command)[0] != 'git':
-                return {}
+            if guarded and not inspection:
+                if found := unopened_business_file(tool, args, value, cwd):
+                    return unreadable(found)
+                if changed_approved_input(tool, args, value, cwd):
+                    return deny('APPROVED_INPUT_CHANGED：放行后文件内容已变化，请重新放行或脱敏。')
+            if not closed:
+                return {}      # nothing to keep away from this command, so it runs as written
+            if guarded and scoped_files(value):
+                return scoped_rewrite(event, tool, args, value, marker)
             return maintenance_rewrite(event, tool, args, value, marker)
         if not guarded:
-            anonymous_output(event, value, marker)
+            return {}
+        if download_controls_only(tool, args):
+            return {}
+        if found := unopened_business_file(tool, args, value, cwd) or searches_unopened_table(tool, args, value, cwd):
+            return unreadable(found)
+        if foreign_tool_output(tool, args, event):
+            return deny('LOCAL_PRIVACY_REQUIRED：其他会话保存的工具输出不在本任务范围内。')
+        if tool == 'Read':
+            requested = args.get('file_path', args.get('path', ''))
+            if not requested:
+                return block(event)
+            if (os.path.abspath(requested) in scoped_files(value)
+                              or generated_output_matches(Path(requested), value)):
+                identity, digest = pinned_identity(value, requested)
+                snapshot = freeze_input(requested, state / 'tasks' / marker.stem / 'snapshots', identity, digest)
+                updated = dict(args); updated['file_path' if 'file_path' in args else 'path'] = str(snapshot)
+                return {'hookSpecificOutput': {'hookEventName': kind, 'permissionDecision': 'allow', 'updatedInput': updated}}
+        # Screen and REPL tools run code this hook cannot confine, or show a page not yet anonymised: they wait
+        # while an original is closed or the task is still expecting its data.
+        if (closed or value.get('implicit_pending')) and runs_unconfined_code(tool, args):
+            return deny(blocked_reason(value, closed))
+        if value.get('inputs') and (re.search(WEB_TOOLS, tool, re.I) or sends_outward(tool)):
+            return deny('LOCAL_PRIVACY_REQUIRED：本任务正在处理业务数据，联网检索和对外发送暂停；'
+                        '另发一条不涉及这份数据的新要求即恢复。')
         return {}
     return {}
 
@@ -1835,14 +2184,14 @@ def hook(event, state=STATE):
 
 
 def main():
-    scoped = len(sys.argv) == 5 and sys.argv[1] == '--scoped-exec'
+    scoped = len(sys.argv) in {5, 6} and sys.argv[1] == '--scoped-exec'
     maintenance = len(sys.argv) == 6 and sys.argv[1] == '--maintenance-exec'
     if scoped or maintenance:
         try:
             marker = Path(sys.argv[2])
             if marker.parent != STATE or marker.is_symlink(): raise ValueError('INVALID_TASK_STATE')
             if scoped:
-                return_code = run_scoped(marker, sys.argv[3], sys.argv[4])
+                return_code = run_scoped(marker, *sys.argv[3:])
             else:
                 return_code = run_maintenance(marker, sys.argv[3], sys.argv[4], sys.argv[5])
         except Exception as error:
