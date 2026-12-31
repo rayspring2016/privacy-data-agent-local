@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from desktop_hook import hook
 import safe_files as safe
-GATEWAY_VERSION = '1.4.5'
+GATEWAY_VERSION = '1.4.6'
 _SAFE_MTIME = Path(safe.__file__).stat().st_mtime_ns
 
 ERROR = 'LOCAL_PRIVACY_BLOCKED: 本地脱敏或完整性检查未通过；禁止改用其他工具读取原件。'

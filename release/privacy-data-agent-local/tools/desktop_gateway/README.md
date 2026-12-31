@@ -4,6 +4,12 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.6 · engine 1.16.0
+
+Files the assistant's own calls create are registered by digest, so naming them later does
+not turn them into new originals. Isolated commands may create the new files they name.
+`test_gateway_146_generated_files.py` covers both.
+
 ## Gateway 1.4.5 · engine 1.16.0
 
 XLSX header detection fails closed: long cells are not field names, a header other than the first wide

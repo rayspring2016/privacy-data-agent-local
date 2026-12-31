@@ -39,8 +39,8 @@ PRIVATE_ROOT = Path.home() / '.local/share/ai-file-privacy/local-display'
 DISPLAY_MARKER = Path.home() / '.local/share/ai-file-privacy/private/local-display-active.json'
 LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不得进入 AI；本机私密窗口运行时禁止 AI 电脑控制和截图。仅可分析匿名预览或网关脱敏输出。'
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
-UNOPENED_REASON = ('LOCAL_PRIVACY_REQUIRED：{name} 尚未脱敏或放行。需要读取时先走网关，'
-                   '或单独一行写“完整路径 放行”。')
+UNOPENED_REASON = ('LOCAL_PRIVACY_REQUIRED：{name} 尚未脱敏或放行。要生成结果请换一个新文件名；'
+                   '需要读取它时先走网关，或单独一行写“完整路径 放行”。')
 NO_FILE_TOOLS = {'ToolSearch', 'AskUserQuestion', 'send_message', 'collaborationsend_message'}
 NATIVE_APPROVAL_PROMPT = ('LOCAL_PRIVACY：本会话有受保护的原件，多数 shell 命令会在隔离环境执行，无法嵌套在 Codex 沙箱内。'
                           '发出这类命令时直接带 sandbox_permissions="require_escalated" 走原生审批，隔离仍然生效；'
@@ -464,6 +464,18 @@ def listed_with(declarations, matches, index):
     return index if wrapped and not re.match(plural, declarations[matches[end].end():]) else end
 
 
+# Words that say the named file is to be produced, immediately before its path.
+PRODUCES = (r'(?:写成|写到|写入|写进|导出(?:到|为|成)?(?:\s*(?:Excel|Word|PPT|PDF|CSV)\s*)?|存(?:为|到|成|在)|放(?:到|在|进)|'
+            r'保存(?:为|到|成)?|另存为?|生成(?:到)?|输出(?:到)?|创建|做成|整理成|汇总成|合并成|转换?成|文件名(?:用|叫|为)?|命名为?|叫做?|'
+            r'做(?:一)?(?:个|份|张)[^，,。；;\n]{0,6}表)\s*[:：]?\s*[“"「\'‘`]?\s*$')
+
+
+def asks_to_produce(prefix, after):
+    '''The user wants this file created, as opposed to supplying it later.'''
+    return (bool(re.search(PRODUCES, prefix, re.I)) and not re.search(r'等我|我(?:会|来|去|要|把|将|已)|稍后|待会', prefix)
+            and not re.match(r'\s*[”"」\'’`）)]?\s*(?:之后|以后|后)', after))
+
+
 def task_scope(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return dict(previous)
@@ -556,6 +568,10 @@ def task_scope(prompt, previous):
             kind = 'sensitive'
         if kind in {'safe', 'template', 'code'} and not os.path.lexists(path):
             # "写到 report.md": a file that does not exist yet is an output, never an approved input.
+            kind = 'output'
+        # A file that does not exist yet and is asked to be made is not an original, however often it is named.
+        if (kind in {'sensitive', 'unknown'} and not os.path.lexists(path)
+                and (path in outputs or asks_to_produce(prefix, declarations[match.end():]))):
             kind = 'output'
         if kind == 'output':
             outputs.append(path)
@@ -694,7 +710,7 @@ def blocked_reason(value, paths):
         return RULE
     failed = set(value.get('failed_inputs', []))
     names = '、'.join(sorted(Path(p).name + ('（网关处理失败）' if p in failed else '（未放行）') for p in paths))
-    return RULE + '\n当前未放开的文件：' + names + '。需要直接读取时，单独一行写“完整路径 放行”。'
+    return RULE + '\n当前未放开的文件：' + names + '。要生成结果请换一个新文件名；需要直接读取时，单独一行写“完整路径 放行”。'
 
 
 def deny(reason=RULE):
@@ -1043,6 +1059,38 @@ def run_isolated(safe, policy_path, command, env, cwd, temporary):
     return result.returncode, started.exists()
 
 
+OUTPUT_SUFFIXES = BUSINESS_SUFFIXES | {'.md', '.html', '.json', '.png', '.jpg', '.svg'}
+
+
+def named_new_files(command, cwd):
+    '''Not-yet-existing files a command names as arguments or hands to a library's save call.'''
+    words = []
+    for line in command.splitlines():
+        try:
+            words += shlex.split(line)
+        except ValueError:
+            continue
+    words = [w.split('=', 1)[1] if w.startswith('-') and '=' in w else w for w in words]
+    words += re.findall(r'(?:\.save|\.to_excel|\.to_csv|\.SaveAs|savefig)\(\s*r?["\']([^"\'\n]+)["\']', command)
+    found = []
+    for word in words:
+        if any(c in word for c in '*?[]()\n') or Path(word).suffix.lower() not in OUTPUT_SUFFIXES:
+            continue
+        path = Path(os.path.abspath(os.path.join(cwd, os.path.expanduser(word))))
+        if (path.parent.is_dir() and not os.path.lexists(path) and not protected_path(path)
+                and not any(q.is_symlink() for q in path.parents)):
+            found.append(str(path))
+    return found
+
+
+def writable_results(command, cwd, value):
+    '''The new files a command names, plus this task's verified outputs.'''
+    targets = named_new_files(command, cwd) if cwd else []
+    targets += [name for name in value.get('generated_outputs', {})
+                if not re.search(r'[*?\[\]]', name) and generated_output_matches(Path(name), value)]
+    return targets
+
+
 def isolation(safe, task, temporary, filesystem):
     '''Write the sandbox policy (no network) and give the child a throwaway HOME.'''
     policy = safe.sandbox_settings(task, 'analysis', network=False)
@@ -1115,6 +1163,7 @@ def run_scoped(marker, command, revision, cwd=None):
         fs['allowWrite'].append(temporary)
         if work and not re.search(r'[*?\[\]]', work):
             fs['allowWrite'].append(work)
+        fs['allowWrite'] += writable_results(command, work, value)
         policy_path, env = isolation(safe, task, temporary, fs)
         env['AI_FILE_INPUTS'] = json.dumps(aliases)
         returncode, started = run_isolated(safe, policy_path, command, env, work or temporary, temporary)
@@ -1226,6 +1275,7 @@ def run_maintenance(marker, command, revision, cwd):
     with tempfile.TemporaryDirectory(prefix='aim-', dir='/private/tmp') as temporary:
         # Default-readable areas stay readable; allowRead stays empty because it would override denyRead.
         writable = [temporary] + ([] if re.search(r'[*?\[\]]', work) else [work])
+        writable += writable_results(command, work, value)
         policy_path, env = isolation(safe, task, temporary,
                                      {'denyRead': denied, 'allowRead': [], 'allowWrite': writable, 'denyWrite': denied})
         returncode, started = run_isolated(safe, policy_path, command, env, work, temporary)
@@ -1976,8 +2026,17 @@ def _hook(event, state):
         else:
             previous = release_clean_pastes(previous, hold)
             prompt = strip_releasable_pastes(prompt, hold)
+        follow_up = False
+        if not asks_protection(prompt):
+            named = {os.path.abspath(unquote(m.group())) for m in re.finditer(PATH_PATTERN, prompt, re.I)}
+            own = {path for path in named if generated_output_matches(Path(path), previous)}
+            if own:
+                follow_up = own == named and bool(previous.get('inputs'))
+                prompt = re.sub(PATH_PATTERN, lambda m: ' ' if os.path.abspath(unquote(m.group())) in own else m.group(),
+                                prompt, flags=re.I)
         carried = set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
-        value = task_scope(prompt, previous)
+        value = dict(previous) if follow_up else task_scope(prompt, previous)
+        if previous.get('runs'): value['runs'] = previous['runs']
         if generated: value['generated_outputs'] = generated
         if hold: value['paste_hold'] = sorted(hold)
         if previous.get('native_approval_hint'): value['native_approval_hint'] = True
@@ -2166,6 +2225,78 @@ def _hook(event, state):
     return {}
 
 
+# Tools whose new files can be the assistant's own work.
+PRODUCING_TOOLS = SHELL_TOOLS | AUTHORING_TOOLS | {'mcp__node_repl__js', 'mcp__node_repl.js'}
+# A call that moves or fetches bytes does not make them the assistant's work.
+BRINGS_FILES_IN = (r'(?<![\w.-])(?:cp|mv|ditto|rsync|scp|sftp|ln|curl|wget|unzip|tar|7z|gh|dws|lark-cli|osascript)(?![\w.-])'
+                   r'|shutil\.(?:copy\w*|move|unpack_archive)|os\.(?:rename|replace)\(|copyFile|download|extractall')
+
+
+def created_since(cwd, since, limit=4000):
+    '''Spreadsheets and documents that appeared under the working directory after `since`.'''
+    seen = 0
+    for folder, names, files in os.walk(cwd):
+        names[:] = [n for n in names if not n.startswith('.') and n not in {'node_modules', 'Library'}]
+        for name in files:
+            seen += 1
+            path = os.path.join(folder, name)
+            if Path(name).suffix.lower() not in BUSINESS_SUFFIXES or os.path.islink(path):
+                continue
+            try:
+                status = os.stat(path)
+            except OSError:
+                continue
+            born = getattr(status, 'st_birthtime', None)
+            if born is not None and born >= since and status.st_nlink == 1:
+                yield path
+        if seen >= limit:
+            return
+
+
+def record_outputs(event, state, result):
+    '''Register files a call produced, so naming them later does not turn them into new originals.'''
+    kind, tool, args = event.get('hook_event_name'), event.get('tool_name', ''), event.get('tool_input', {})
+    if kind not in {'PreToolUse', 'PostToolUse'} or tool not in PRODUCING_TOOLS or not isinstance(args, dict):
+        return
+    marker = state / (hashlib.sha256(event['session_id'].encode()).hexdigest() + '.json')
+    if marker.is_symlink() or not marker.exists():
+        return
+    value = json.loads(marker.read_text())
+    cwd = event.get('cwd')
+    if not isinstance(cwd, str) or not os.path.isabs(cwd):
+        return
+    if isinstance(args.get('workdir'), str) and args['workdir']:
+        cwd = os.path.join(cwd, os.path.expanduser(args['workdir']))
+    runs, key = value.setdefault('runs', {}), str(event.get('tool_use_id') or 'last')
+    registry = value.get('generated_outputs', {})
+    if kind == 'PreToolUse':
+        if result.get('hookSpecificOutput', {}).get('permissionDecision') == 'deny':
+            return
+        matched = [name for name in registry if generated_output_matches(Path(name), value)]
+        known = {os.path.realpath(p).casefold() for p in [*matched, *released_originals(value), *scoped_files(value)]}
+        unapproved = any(Path(path).suffix.lower() in BUSINESS_SUFFIXES and os.path.realpath(path).casefold() not in known
+                         for path in referenced_files(tool, args, cwd))
+        text = '\n'.join(text for name, text in string_values(args) if name in COMMAND_KEYS)
+        runs[key] = {'start': time.time(), 'matched': matched,
+                     'adopt': not unapproved and not re.search(BRINGS_FILES_IN, text, re.I)}
+        for old in list(runs)[:-20]:
+            del runs[old]
+    else:
+        run = runs.pop(key, None)
+        if run is None:
+            return
+        # A write the hook has just reported as wrong stays unregistered.
+        if not output_tool_failed(event) and result.get('decision') != 'block':
+            changed = [name for name in run['matched']
+                       if os.path.isfile(name) and os.stat(name).st_mtime >= run['start']]
+            created = list(created_since(cwd, run['start'])) if run['adopt'] else []
+            for name in [*changed, *created]:
+                path = Path(name)
+                if not protected_path(path) and not any(q.is_symlink() for q in [path, *path.parents]):
+                    value.setdefault('generated_outputs', {})[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest()
+    save_state(marker, value)
+
+
 def hook(event, state=STATE):
     try:
         state = Path(state)
@@ -2178,7 +2309,12 @@ def hook(event, state=STATE):
         with os.fdopen(fd, 'r+') as lock:
             if os.fstat(lock.fileno()).st_nlink != 1: raise ValueError('LINKED_HOOK_LOCK')
             fcntl.flock(lock, fcntl.LOCK_EX)
-            return _hook(event, state)
+            result = _hook(event, state)
+            try:
+                record_outputs(event, state, result)
+            except (OSError, ValueError, KeyError):
+                pass      # bookkeeping never blocks a call; an unrecorded file is simply treated as new
+            return result
     except Exception:
         return block(event)
 
