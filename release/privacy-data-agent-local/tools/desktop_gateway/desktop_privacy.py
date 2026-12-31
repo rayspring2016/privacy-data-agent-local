@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from desktop_hook import hook
 import safe_files as safe
-GATEWAY_VERSION = '1.4.4'
+GATEWAY_VERSION = '1.4.5'
 _SAFE_MTIME = Path(safe.__file__).stat().st_mtime_ns
 
 ERROR = 'LOCAL_PRIVACY_BLOCKED: 本地脱敏或完整性检查未通过；禁止改用其他工具读取原件。'
@@ -25,7 +25,9 @@ ERROR_CODES = frozenset({
     'INVALID_ARTIFACT', 'INVALID_PAGE', 'ARTIFACT_CHANGED', 'INVALID_HEADERS',
     'INVALID_ROWS', 'UNKNOWN_TOOL', 'ENGINE_VERSION_MISMATCH', 'ENGINE_INTEGRITY_FAILED',
     'WRONG_ENGINE_LOADED', 'PREPARED_VALUE_INVALID', 'LINKED_STATE_DIRECTORY',
-    'UNSAFE_INPUT_FILE', 'INPUT_CHANGED', 'UNSAFE_INPUT_PATH', 'UNSUPPORTED_OR_LINKED_INPUT',
+    'UNSAFE_INPUT_FILE', 'INPUT_CHANGED', 'UNSAFE_INPUT_PATH',
+    'INPUT_NOT_FOUND', 'UNSUPPORTED_INPUT_FORMAT', 'LINKED_INPUT',
+    'INVALID_TABLE_SELECTION', 'SHEET_NOT_FOUND', 'HEADER_ROW_NOT_FOUND', 'HEADER_ROW_UNCONFIRMED',
     'INPUT_PATH_PERMISSION_DENIED',
     'IDENTITY_STORE_BUSY', 'IDENTITY_STORE_UNREADABLE', 'IDENTITY_STORE_CONFLICT',
     'LINKED_INPUT_PARENT', 'HARDLINKED_INPUT', 'DUPLICATE_INPUT_HEADERS', 'NO_VISIBLE_TABLE', 'INVALID_POLICY',
@@ -37,7 +39,23 @@ ERROR_CODES = frozenset({
     'INPUT_ENCODING_UNSUPPORTED', 'INPUT_EMPTY', 'INPUT_PARSE_FAILED', 'INPUT_PATH_PERMISSION_DENIED', 'ARTIFACT_UNREADABLE',
     'PRIVACY_POLICY_REQUIRED', 'REPUBLISH_REQUIRED', 'GATEWAY_INTERNAL_ERROR',
 })
+HEADER_REASONS = frozenset({
+    'NO_RECOGNIZED_HEADER', 'TIED_CANDIDATES', 'BEST_MATCH_BELOW_FIRST_WIDE_ROW',
+    'ROW_BLANK_OR_OUT_OF_RANGE', 'SPECIFIED_ROW_NOT_FIRST_WIDE_ROW', 'DUPLICATE_LABELS',
+})
+HEADER_HINT = (' 诊断里 sheet 为第几张表(从1起)，rows 为行号、非空格数、像列名的格数。'
+               '请向用户确认表头在第几行，再用 tables=[{"sheet":序号,"header_row":行号}] 重试，不要猜行号。')
 HINTS = {
+    'INPUT_NOT_FOUND': ' 该路径下没有这个文件：请核对文件名与所在目录。',
+    'UNSUPPORTED_INPUT_FORMAT': ' 只支持普通的 .csv/.xlsx/.docx/.pdf 文件。',
+    'LINKED_INPUT': ' 该路径是符号链接或替身：请使用原文件本身的路径。',
+    'INVALID_TABLE_SELECTION': (' tables 仅用于 XLSX：每项含 sheet(表名或从1起的序号) 和/或 header_row(行号)，'
+                                '有多张可见表时必须写 sheet，且不可重复。'),
+    'SHEET_NOT_FOUND': ' 指定的工作表不存在或已隐藏。',
+    'EXCEL_HEADER_NOT_FOUND': HEADER_HINT,
+    'AMBIGUOUS_INPUT_HEADERS': HEADER_HINT,
+    'HEADER_ROW_NOT_FOUND': ' 指定的表头行是空行或超出数据范围：请向用户核对行号。',
+    'HEADER_ROW_UNCONFIRMED': ' 指定行不像表头(上面还有更宽或相近的行，或该行过窄)，需用户在本机弹窗确认；未确认已停止。请向用户核对行号。',
     'PRIVACY_POLICY_REQUIRED': ' 请按用户指令传入 policy 或 column_rules（Word/PDF 可用 document_rules_path）；不会套用默认策略。',
     'REPUBLISH_REQUIRED': ' 该发布记录没有隐私策略，请带策略重新调用 prepare_file 生成副本。',
     'INVALID_COLUMN_RULES': (' 列规则写法有误：每个选择器只能有 header、letter、index 之一；sheet 可省略，填写时必须是非空的工作表名文字；'
@@ -50,6 +68,17 @@ HINTS = {
     'DOCUMENT_AUDIT_FAILED': ' 结果中仍有疑似个人信息，已停止；若是读取旧副本，请重新调用 prepare_file 生成。',
 }
 PARSERS = {'openpyxl', 'docx', 'pypdf', 'zipfile'}
+
+
+def header_diagnostics(found):
+    """Rebuild from whitelisted structural fields only."""
+    if type(found) is not dict or found.get('reason') not in HEADER_REASONS or type(found.get('sheet')) is not int:
+        return {}
+    result = {'sheet': found['sheet'], 'reason': found['reason'], 'rows': [
+        {key: row[key] for key in ('row', 'filled', 'recognized') if type(row.get(key)) is int}
+        for row in found.get('rows', [])[:20] if type(row) is dict]}
+    columns = [x for x in found.get('columns', []) if type(x) is str and re.fullmatch(r'[A-Z]{1,3}', x)]
+    return {**result, 'columns': columns} if columns else result
 
 
 def internal_location(error):
@@ -75,6 +104,9 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'source_path': {'type': 'string'},
          'document_rules_path': {'type': 'string', 'description': '本地规则绝对路径。表格支持 {"table_profile":"hr_business_context"}；Word/PDF 支持 mode 为 auto/custom/combined 和 terms 本地词表。只根据用户明确授权选择规则。'},
+         'tables': {'type': 'array', 'description': '仅 XLSX。指定要处理的工作表与表头行，如 [{"sheet":"工作提交表","header_row":1}]；sheet 为表名或从1起的序号(只有一张可见表时可省略)，header_row 省略则自动识别。填写后只处理列出的表。行号必须来自用户，不要猜。',
+                    'items': {'type': 'object', 'properties': {'sheet': {'type': ['string', 'integer']},
+                              'header_row': {'type': 'integer', 'minimum': 1}}, 'additionalProperties': False}},
          'column_rules': {'type': 'object', 'description': '列级策略，仅表格(CSV/XLSX)。mask/keep/identity 为选择器数组（identity=“姓名+工号”类身份列：拆出姓名与工号，按统一编号库生成与其他文件一致的匿名编号并保留原排版，无法唯一拆分时阻断而不猜），选择器可为表头字符串，或 {sheet?, header|letter|index(从1起)}；others 为 auto(默认，按分类策略)/keep/mask。keep 为原样保留用户明确指定的列；others=keep 时，自动识别为敏感而未被明确列出的列会阻断并提示，需用户逐列决定。定位失败、重复或冲突一律报错，不会静默选列。仅在用户明确指定列范围时使用。identity 对象可显式设 authority=employee_id，仅按工号生成编号，姓名无法唯一匹配时待核验。仅在明确要求处理支持的问卷反馈表头时使用 keep 对象的 header 和 sanitize=questionnaire_feedback，继续脱敏文本中的身份信息。',
                            'properties': {'mask': {'type': 'array', 'items': {}}, 'keep': {'type': 'array', 'items': {}},
                                           'identity': {'type': 'array', 'items': {}},
@@ -132,7 +164,7 @@ def call(name, arguments, state=safe.DEFAULT_STATE):
         _SAFE_MTIME = modified
     state = Path(state)
     if name == 'prepare_file':
-        if set(arguments) - {'source_path', 'policy', 'document_rules_path', 'column_rules'}: raise ValueError('INVALID_ARGUMENTS')
+        if set(arguments) - {'source_path', 'policy', 'document_rules_path', 'column_rules', 'tables'}: raise ValueError('INVALID_ARGUMENTS')
         policy = arguments.get('policy')
         # Refuse before the file picker opens or any original is touched.
         safe.require_privacy_settings(policy, arguments.get('column_rules'), arguments.get('document_rules_path'))
@@ -146,7 +178,7 @@ def call(name, arguments, state=safe.DEFAULT_STATE):
         if not isinstance(source, str) or not Path(source).is_absolute(): raise ValueError('ABSOLUTE_PATH_REQUIRED')
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             result = safe.prepare(Path(source), state, policy, document_rules_path=arguments.get('document_rules_path'),
-                                column_rules=arguments.get('column_rules'))
+                                column_rules=arguments.get('column_rules'), table_selection=arguments.get('tables'))
         return {'status': 'prepared', 'anonymizer_version': result['anonymizer_version'],
                 'gateway_version':GATEWAY_VERSION,
                 'data_rows': result['data_rows'], 'applied_policy':result['applied_policy'],
@@ -212,6 +244,9 @@ def rpc(request):
             diagnostics = {}
             if code == 'GATEWAY_INTERNAL_ERROR':
                 diagnostics = {'位置': internal_location(error), '类型': 'KeyError' if isinstance(error, KeyError) else 'TypeError'}
+            found = getattr(error, 'header_diagnostics', None)
+            if found is not None:
+                diagnostics = header_diagnostics(found)
             letters = getattr(error, 'columns', None)
             if code in {'COLUMN_RULES_UNRESOLVED_SENSITIVE', 'COLUMN_IDENTITY_UNPARSEABLE'} and type(letters) is list:
                 diagnostics = {'unresolved_columns': [x for x in letters if type(x) is str and re.fullmatch(r'[A-Z]{1,3}', x)][:50]}

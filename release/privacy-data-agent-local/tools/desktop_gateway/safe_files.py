@@ -727,18 +727,29 @@ def resolve_system_alias(source):
     return source
 
 
-def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, column_rules=None):
+def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, column_rules=None,
+            table_selection=None):
     require_privacy_settings(policy, column_rules, document_rules_path)   # before the original is touched
     import pandas as pd
     policy = validate_policy({} if policy is None else policy)
     rules = validate_column_rules(column_rules)
+    import excel_headers
+    selection = excel_headers.validate_table_selection(table_selection)
     source = Path(source).expanduser()
     canonical = resolve_system_alias(source)
     # A local-only policy may be registered under either spelling.
     display_settings = local_display_settings(source) or local_display_settings(canonical)
     source = canonical
-    if source.is_symlink() or source.suffix.lower() not in {'.csv', '.xlsx', '.docx', '.pdf'} or not source.is_file():
-        raise ValueError('UNSUPPORTED_OR_LINKED_INPUT')
+    try:
+        mode = source.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        raise ValueError('INPUT_NOT_FOUND') from None
+    if stat.S_ISLNK(mode):
+        raise ValueError('LINKED_INPUT')
+    if source.suffix.lower() not in {'.csv', '.xlsx', '.docx', '.pdf'} or not stat.S_ISREG(mode):
+        raise ValueError('UNSUPPORTED_INPUT_FORMAT')
+    if selection is not None and source.suffix.lower() != '.xlsx':
+        raise ValueError('INVALID_TABLE_SELECTION')
     if any(parent.is_symlink() for parent in source.parents):
         raise ValueError('LINKED_INPUT_PARENT')
     if source.stat().st_nlink != 1:
@@ -757,7 +768,7 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
         return {**result, 'warnings': warnings}
     if document_rules_path is not None:
         policy = table_context_policy(document_rules_path, policy)
-    tables, table_info = [], []
+    tables, table_info, skipped_sheets = [], [], 0
     if source.suffix.lower() == '.csv':
         # pandas silently renames duplicate headers ("项目" -> "项目.1"); check the raw header row.
         raw_headers = next(csv.reader(io.StringIO(snapshot.decode('utf-8-sig'), newline='')), [])
@@ -777,7 +788,9 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 return (detect_column_entity_type(header) or detect_optional_column_entity_type(header)
                         or financial_label(header) or payroll_kind(header) or business_number_label(header)
                         or policy['business_context'] == 'keep' and business_context_label(header))
-            for headers, values, info in workbook_tables(workbook, known_header):
+            if selection is not None:
+                skipped_sheets = sum(sheet.sheet_state == 'visible' for sheet in workbook) - len(selection)
+            for headers, values, info in workbook_tables(workbook, known_header, selection):
                 # Blank dates (NaT) ignore the first fill and survive astype(str) as NaN; fill again as text.
                 tables.append(pd.DataFrame(values, columns=headers).fillna('').astype(str).fillna(''))
                 table_info.append(info)
@@ -1020,7 +1033,8 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
         migrate_dashboard(display_settings['dashboard_dir'], state)
     return {'status':'prepared', 'anonymizer_version':VERSION, 'applied_policy':policy, 'prepared_files':outputs,
             'data_rows':sum(len(rows) for _, rows, _ in staged),
-            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()) + kept_warnings,
+            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()) + kept_warnings
+                        + ([{'code': 'XLSX_SHEETS_NOT_SELECTED', 'count': skipped_sheets}] if skipped_sheets else []),
             **({'applied_column_rules': rules['echo']} if rules else {})}
 
 

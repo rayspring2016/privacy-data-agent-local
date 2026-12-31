@@ -7,6 +7,7 @@ import datetime as dt
 import pathlib
 import random
 import re
+import stat
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -40,14 +41,14 @@ class Store:
 
 
 class MemoryPath(type(pathlib.Path())):
-    def is_file(self): return True
-    def is_symlink(self): return False
+    def lstat(self): return type('S', (), {'st_mode': stat.S_IFREG})
     def mkdir(self, *a, **k): pass
     def stat(self, **k): return type('S', (), {'st_nlink': 1})
 
 
 class MemoryBook:
     """Rows as a read-only workbook would yield them, without openpyxl's temporary files."""
+    sheetnames = ['S1']
     def __init__(self, rows): self.rows, self.title, self.sheet_state = rows, 'S1', 'visible'
     def __iter__(self): return iter([self])
     def iter_rows(self, values_only=True): return iter([tuple(r) for r in self.rows])

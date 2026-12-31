@@ -4,6 +4,12 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.5 · engine 1.16.0
+
+XLSX header detection fails closed: long cells are not field names, a header other than the first wide
+row is confirmed locally, and `tables` selects sheets and header rows. Header errors report sheet ordinal,
+row numbers and counts only. `test_header_selection_145.py` covers it.
+
 ## Gateway 1.4.4 · engine 1.16.0
 
 Protection applies to files rather than to the whole conversation: unreleased originals,
