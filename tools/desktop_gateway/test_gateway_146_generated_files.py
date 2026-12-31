@@ -180,3 +180,48 @@ def test_naming_a_file_the_user_will_supply_still_protects_it(gate, words):
     say(gate, words.format(x=target))
     target.write_bytes(b'raw data the user put there')
     assert denied(shell(gate, f'head {target}'))
+
+
+PRODUCING = ['把汇总写成 {x}', '结果导出到 {x}', '汇总后存为 {x}', '做一个汇总表放到 {x}', '按部门汇总,文件名用 {x}',
+             '帮我做个表 {x}', '写入 {x}', '导出 Excel:{x}', '把员工数据整理成 {x}', '生成到 {x} ,然后检查 {x}']
+
+
+@pytest.mark.parametrize('words', PRODUCING)
+def test_naming_the_file_to_be_produced_does_not_lock_it(gate, words):
+    module, work, outside = gate
+    target = outside / 'summary.xlsx'
+    say(gate, words.format(x=target))
+    assert not denied(shell(gate, f'python3 make_report.py {target}'))
+
+
+@pytest.mark.parametrize('folder', ['work', 'outside'])
+@pytest.mark.parametrize('words', ['把汇总写成 {x}', '把员工数据整理成 {x}'])
+def test_the_requested_result_the_assistant_wrote_is_its_own(gate, words, folder):
+    module, work, outside = gate
+    target = (work if folder == 'work' else outside) / 'summary.xlsx'
+    say(gate, words.format(x=target))
+    executed(gate, f'python3 make_report.py {target}', target)
+    assert not denied(shell(gate, f'head {target}'))
+    say(gate, f'把 {target} 的标题改一下')
+    assert not denied(shell(gate, f'python3 restyle.py {target}'))
+
+
+@pytest.mark.parametrize('words', ['把汇总写成 {x}', '结果导出到 {x}'])
+def test_a_file_someone_else_put_at_the_requested_path_stays_closed_on_continue(gate, words):
+    module, work, outside = gate
+    target = outside / 'summary.xlsx'
+    say(gate, words.format(x=target))
+    target.write_bytes(b'raw data the user exported there')
+    say(gate, '继续,文件放好了')
+    assert denied(shell(gate, f'head {target}'))
+    assert denied(send(gate, 'PreToolUse', tool_name='Read', tool_input={'file_path': str(target)}))
+
+
+def test_a_copy_onto_the_requested_path_is_not_the_assistants_own(gate):
+    module, work, outside = gate
+    raw = outside / 'raw.xlsx'
+    raw.write_bytes(b'never approved')
+    target = work / 'summary.xlsx'
+    say(gate, f'把汇总写成 {target}')
+    executed(gate, f'cp {raw} {target}', target)
+    assert denied(shell(gate, f'head {target}'))

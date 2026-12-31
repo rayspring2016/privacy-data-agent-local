@@ -77,6 +77,7 @@ tools/desktop_gateway/test_gateway_144_file_protection.py
 tools/desktop_gateway/test_gateway_146_generated_files.py
 tools/desktop_gateway/test_gateway_diagnostics_1206.py
 tools/desktop_gateway/test_gateway_errors.py
+tools/desktop_gateway/test_gateway_hook_interpreter.py
 tools/desktop_gateway/test_generated_output_updates.py
 tools/desktop_gateway/test_header_selection_145.py
 tools/desktop_gateway/test_hook_maintenance_isolation.py

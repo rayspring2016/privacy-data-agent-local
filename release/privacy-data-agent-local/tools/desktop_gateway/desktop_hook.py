@@ -464,6 +464,29 @@ def listed_with(declarations, matches, index):
     return index if wrapped and not re.match(plural, declarations[matches[end].end():]) else end
 
 
+# Words that say the named file is to be produced, immediately before its path.
+PRODUCES = (r'(?:写成|写到|写入|写进|导出(?:到|为|成)?(?:\s*(?:Excel|Word|PPT|PDF|CSV)\s*)?|存(?:为|到|成|在)|放(?:到|在|进)|'
+            r'保存(?:为|到|成)?|另存为?|生成(?:到)?|输出(?:到)?|创建|做成|整理成|汇总成|合并成|转换?成|文件名(?:用|叫|为)?|命名为?|叫做?|'
+            r'做(?:一)?(?:个|份|张)[^，,。；;\n]{0,6}表)\s*[:：]?\s*[“"「\'‘`]?\s*$')
+
+
+def asks_to_produce(prefix, after):
+    '''The user wants this file created, as opposed to supplying it later.'''
+    return (bool(re.search(PRODUCES, prefix, re.I)) and not re.search(r'等我|我(?:会|来|去|要|把|将|已)|稍后|待会', prefix)
+            and not re.match(r'\s*[”"」\'’`）)]?\s*(?:之后|以后|后)', after))
+
+
+def requested_results(prompt):
+    '''Named files that do not exist yet and are asked to be made.'''
+    declarations, found = request_text(prompt), set()
+    for match in re.finditer(PATH_PATTERN, declarations, re.I):
+        path = os.path.abspath(unquote(match.group()))
+        prefix = re.split(r'[\n，,；;]', declarations[:match.start()])[-1]
+        if not os.path.lexists(path) and asks_to_produce(prefix, declarations[match.end():]):
+            found.add(path)
+    return found
+
+
 def task_scope(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return dict(previous)
@@ -556,6 +579,10 @@ def task_scope(prompt, previous):
             kind = 'sensitive'
         if kind in {'safe', 'template', 'code'} and not os.path.lexists(path):
             # "写到 report.md": a file that does not exist yet is an output, never an approved input.
+            kind = 'output'
+        # Not locked while it does not exist. unclaimed_results closes it if somebody else puts a file there.
+        if (kind in {'sensitive', 'unknown'} and not os.path.lexists(path)
+                and (path in outputs or asks_to_produce(prefix, declarations[match.end():]))):
             kind = 'output'
         if kind == 'output':
             outputs.append(path)
@@ -848,6 +875,21 @@ def released_originals(value):
     return {v['path'] for v in value.get('inputs', []) if v['role'] in {'safe', 'template'}}
 
 
+def expand_glob(candidate, recursive=False):
+    '''Brackets in a command need not be a pattern: Python 3.9 raises on a reversed range such as [y-d].'''
+    try:
+        return glob.glob(candidate, recursive=recursive)
+    except re.error:
+        return [candidate]
+
+
+def name_matches(name, pattern, unreadable=False):
+    try:
+        return fnmatch.fnmatchcase(name, pattern)
+    except re.error:
+        return unreadable
+
+
 def brace_expansions(word, most=64):
     '''The shell expands {a,b} before it globs; spell out the same names.'''
     found = re.search(r'\{([^{}]*,[^{}]*)\}', word)
@@ -893,7 +935,7 @@ def references_protected_original(tool, args, value, cwd):
         pattern = args.get('glob')
         found = under(canonical_path(args.get('path') or '.', cwd))
         return any(not isinstance(pattern, str) or '{' in pattern
-                   or fnmatch.fnmatch(os.path.basename(path), pattern.casefold()) for path in found)
+                   or name_matches(os.path.basename(path), pattern.casefold(), unreadable=True) for path in found)
     for key, text in string_values(args):
         if key not in COMMAND_KEYS or text.lstrip().startswith('*** Begin Patch'):
             continue
@@ -907,7 +949,7 @@ def references_protected_original(tool, args, value, cwd):
             if re.search(r'[*?\[]', word):
                 for candidate in path_candidates(word, bases):
                     pattern = os.path.join(os.path.realpath(os.path.dirname(candidate)), os.path.basename(candidate))
-                    if any(fnmatch.fnmatchcase(path, pattern.casefold()) for path in real):
+                    if any(name_matches(path, pattern.casefold()) for path in real):
                         return True
         names = {os.path.basename(word) for word in words}
         recursive_flag = any(word == '--recursive' or re.fullmatch(r'-[A-Za-z]*[rR][A-Za-z]*', word) for word in words)
@@ -1196,9 +1238,16 @@ def unapproved_outputs(value):
     return found
 
 
+def unclaimed_results(value):
+    '''A requested result that exists but was not written by the assistant is somebody's own file.'''
+    return {path for path in value.get('expected_results', [])
+            if os.path.isfile(path) and not generated_output_matches(Path(path), value)}
+
+
 def maintenance_originals(value):
     """Originals that are closed to every tool: protected, unreleased or never approved."""
-    originals = set(value.get('protected_inputs', [])) | unreleased_originals(value) | unapproved_outputs(value)
+    originals = (set(value.get('protected_inputs', [])) | unreleased_originals(value) | unapproved_outputs(value)
+                 | unclaimed_results(value))
     return originals - released_originals(value)
 
 
@@ -1502,7 +1551,7 @@ def referenced_files(tool, args, cwd):
         if kind == 'content' or authoring and kind != 'path':
             continue
         for candidate in [c for name in brace_expansions(word) for c in path_candidates(name, bases)]:
-            matches = glob.glob(candidate, recursive=True)[:200] if re.search(r'[*?\[]', candidate) else [candidate]
+            matches = expand_glob(candidate, recursive=True)[:200] if re.search(r'[*?\[]', candidate) else [candidate]
             for match in matches:
                 if os.path.isfile(match):
                     yield match
@@ -1574,7 +1623,7 @@ def searches_unopened_table(tool, args, value, cwd, limit=2000):
         names[:] = [n for n in names if not n.startswith('.') and n != 'node_modules']
         for name in files:
             seen += 1
-            wanted = not isinstance(pattern, str) or '{' in pattern or fnmatch.fnmatch(name, pattern)
+            wanted = not isinstance(pattern, str) or '{' in pattern or name_matches(name, pattern, unreadable=True)
             if Path(name).suffix.lower() in {'.csv', '.tsv'} and wanted and unopened(os.path.join(folder, name)):
                 return os.path.join(folder, name)
         if seen >= limit:
@@ -1602,7 +1651,7 @@ def shell_overwrites_input(args, value, cwd, command=None):
     def hit(word):
         for name in brace_expansions(word):
             for candidate in path_candidates(name, bases):
-                for match in (glob.glob(candidate) if re.search(r'[*?\[]', candidate) else [candidate]):
+                for match in (expand_glob(candidate) if re.search(r'[*?\[]', candidate) else [candidate]):
                     if os.path.realpath(match).casefold() in inputs:
                         return match
         return None
@@ -1997,6 +2046,7 @@ def _hook(event, state):
             'isError': True, 'content': [{'type': 'text', 'text': str(event.get('error', ''))}]})
     if kind == 'UserPromptSubmit':
         prompt = absolute_paths(event.get('prompt', ''), event.get('cwd'))
+        requested = requested_results(prompt)
         exposed = pasted_identifiers(event.get('prompt', ''))
         if exposed:
             return {'decision': 'block', 'reason': PASTE_BLOCKED + '、'.join(f'{name} {count} 处' for name, count in exposed.items())}
@@ -2021,6 +2071,8 @@ def _hook(event, state):
         carried = set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
         value = dict(previous) if follow_up else task_scope(prompt, previous)
         if previous.get('runs'): value['runs'] = previous['runs']
+        expected = set(previous.get('expected_results', [])) | requested
+        if expected: value['expected_results'] = sorted(expected)
         if generated: value['generated_outputs'] = generated
         if hold: value['paste_hold'] = sorted(hold)
         if previous.get('native_approval_hint'): value['native_approval_hint'] = True
@@ -2237,6 +2289,15 @@ def created_since(cwd, since, limit=4000):
             return
 
 
+def born_since(path, since):
+    try:
+        status = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return False
+    born = getattr(status, 'st_birthtime', None)
+    return born is not None and born >= since and stat.S_ISREG(status.st_mode) and status.st_nlink == 1
+
+
 def record_outputs(event, state, result):
     '''Register files a call produced, so naming them later does not turn them into new originals.'''
     kind, tool, args = event.get('hook_event_name'), event.get('tool_name', ''), event.get('tool_input', {})
@@ -2261,8 +2322,8 @@ def record_outputs(event, state, result):
         unapproved = any(Path(path).suffix.lower() in BUSINESS_SUFFIXES and os.path.realpath(path).casefold() not in known
                          for path in referenced_files(tool, args, cwd))
         text = '\n'.join(text for name, text in string_values(args) if name in COMMAND_KEYS)
-        runs[key] = {'start': time.time(), 'matched': matched,
-                     'adopt': not unapproved and not re.search(BRINGS_FILES_IN, text, re.I)}
+        moves = bool(re.search(BRINGS_FILES_IN, text, re.I))
+        runs[key] = {'start': time.time(), 'matched': matched, 'moves': moves, 'adopt': not unapproved and not moves}
         for old in list(runs)[:-20]:
             del runs[old]
     else:
@@ -2274,6 +2335,8 @@ def record_outputs(event, state, result):
             changed = [name for name in run['matched']
                        if os.path.isfile(name) and os.stat(name).st_mtime >= run['start']]
             created = list(created_since(cwd, run['start'])) if run['adopt'] else []
+            if not run.get('moves', True):
+                created += [name for name in value.get('expected_results', []) if born_since(name, run['start'])]
             for name in [*changed, *created]:
                 path = Path(name)
                 if not protected_path(path) and not any(q.is_symlink() for q in [path, *path.parents]):
@@ -2296,11 +2359,13 @@ def hook(event, state=STATE):
             result = _hook(event, state)
             try:
                 record_outputs(event, state, result)
-            except (OSError, ValueError, KeyError):
+            except Exception:
                 pass      # bookkeeping never blocks a call; an unrecorded file is simply treated as new
             return result
-    except Exception:
-        return block(event)
+    except Exception as error:
+        # Still refused, but named for what it is, so it is not mistaken for a file that needs anonymising.
+        return block(event, f'LOCAL_PRIVACY_HOOK_ERROR：隐私 hook 判断时内部出错（{type(error).__name__}），为安全起见拒绝。'
+                            '这不表示有文件需要脱敏；请把出错的命令反馈给维护者。')
 
 
 def main():
