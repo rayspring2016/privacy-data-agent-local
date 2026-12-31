@@ -234,7 +234,13 @@ def test_window_offers_the_first_wide_row_when_others_tie(tmp_path, dialog):
     assert [item['row'] for item in found['rows']] == [1, 2, 3]
 
 
+def test_wrapped_headers_are_still_field_names(tmp_path, dialog):
+    rows = [['序号', '提交\n人', '所属\r\n部门'], [1, '测试员1', '合成内容']]
+    assert prepare(tmp_path, xlsx(tmp_path, rows))[0]['data_rows'] == 1
+    assert not dialog.scripts
+
+
 def test_long_and_sentence_cells_are_not_field_names():
-    assert not excel_headers.label_cell('实发工资\n（元）')
+    assert excel_headers.label_cell('实发工资\n（元）')
     assert not excel_headers.label_cell(LONG[0] * 2)
     assert not excel_headers.label_cell('跟进所属部门。')

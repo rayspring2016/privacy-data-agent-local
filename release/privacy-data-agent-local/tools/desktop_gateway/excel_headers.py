@@ -40,7 +40,7 @@ LABEL_LIMIT = 20      # longer cells and sentences are content, not field names
 
 
 def label_cell(text):
-    return len(text) <= LABEL_LIMIT and '\n' not in text and '\r' not in text and '。' not in text
+    return len(text) <= LABEL_LIMIT and '。' not in text
 
 
 def column_name(number):
