@@ -230,14 +230,70 @@ def business_metric_value(value):
     return text if business_number_label(text) and not re.search(r'\d', text) else HIDDEN
 
 
+# A column nobody could name keeps its figures, dates and fixed choices, cell by cell. Anything else in it,
+# a name or a department included, stays hidden.
+_FIGURE = re.compile(r'[¥￥$]?\s*[-+]?\d[\d,]*(?:\.\d+)?\s*(?:%|‰|元|万元?|亿元?|千元?|[kKwW]|人|次|天|月|年|分|倍|个|件|单|小时)?'
+                     r'|\d{1,6}\s*[-~至]\s*\d{1,6}\s*(?:%|元|万元?|千元?|[kKwW]|人|天|年|分)?')
+_DATE = re.compile(r'(?:19|20)\d\d\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2}日?)?月?(?: \d\d:\d\d(?::\d\d)?)?'
+                   r'|\d{1,2}月(?:\d{1,2}日)?|(?:19|20)\d\d年')
+_CHOICE = re.compile(r'是|否|有|无|男|女|[ABCDS][+-]?|优秀?|良好?|中|差|合格|不合格|待改进|达标|未达标|在职|离职|试用期?|正式|实习|'
+                     r'苏州|上海|北京|深圳|[PMTL]\d{1,2}(?:-\d)?|Q[1-4]|H[12]|第?[一二三四1-4]季度|合计|小计|总计|平均|[-—/]+|True|False')
+# Columns that identify a person by number stay hidden whatever their cells look like.
+_IDENTIFYING_HEADER = re.compile(r'号|编码|账户|账号|银行卡|证件|身份证|护照|电话|手机|邮箱|微信|QQ|(?<![A-Za-z])id(?![A-Za-z])|code|'
+                                 r'出生|生日|birth|地址|住址|籍贯|户籍', re.I)
+_DEPARTMENT_LIKE = re.compile(r'[一-龥A-Za-z]{2,}(?:部|中心|事业部|团队|组|公司|集团|院)(?![门类])')
+_PERSON_LIKE = re.compile(r'(?!周期|周末|高温|高管|高级|高薪|任务|任职|任期|程度|苏州|黄金|何时|董事|叶子|林业|方案)'
+                          r'[王李张刘陈杨黄赵吴周徐孙朱胡郭林何高罗郑梁谢宋唐韩冯邓曹彭曾肖萧董袁潘蒋蔡杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范'
+                          r'廖贾夏韦邹孟熊秦邱薛侯顾郝龚邵戴][一-龥]{1,2}')
+
+
+def open_value(value, known=frozenset()):
+    text = str(value).strip()
+    if not text:
+        return ''
+    if text in known or max(map(len, re.findall(r'\d+', text.replace(',', ''))), default=0) >= 11:
+        return HIDDEN
+    if pii_identifiers.find(text):
+        return HIDDEN
+    if _FIGURE.fullmatch(text) or _DATE.fullmatch(text) or _CHOICE.fullmatch(text):
+        return text
+    return text if business_metric_value(text) != HIDDEN else HIDDEN
+
+
+# "部门不脱敏" opens columns that ARE a department field. "团队成员" or "部门经理" hold people and stay closed.
+DEPARTMENT_HEADER = re.compile(r'(?:员工|客户)?(?:所属|归属|所在|直属|上级|[一二三四五]级)*'
+                               r'(?:部门|组织|中心|组别|小组|团队|事业部|大区|区域|科室|业务线)(?:名称)?\d?')
+
+
+def open_department(value, people=frozenset()):
+    text = str(value).strip()
+    if not text:
+        return ''
+    person = _PERSON_LIKE.fullmatch(text) and not re.search(r'[部组处科室院]$|中心$', text)
+    if len(text) > 60 or person or pii_identifiers.find(text) or any(name in text for name in people):
+        return HIDDEN
+    return text
+
+
+def open_label(header, known=frozenset(), departments=False):
+    """A column name the model may see: never one that could be a person or a department."""
+    text = str(header).strip()
+    if (not text or len(text) > 40 or text.startswith('__') or pii_identifiers.find(text, deep=True)
+            or not departments and _DEPARTMENT_LIKE.search(text) or _PERSON_LIKE.fullmatch(text)
+            or any(name == text or len(name) >= 3 and name in text for name in known)):
+        return None
+    return text
+
+
 def validate_policy(policy):
     if type(policy) is not dict or set(policy) - {*POLICY_FIELDS, 'department'}:
         raise ValueError('INVALID_POLICY')
-    result = {key: policy.get(key, 'mask') for key in POLICY_FIELDS}
+    shown = 'keep' if policy.get('salary', 'keep') == 'keep' else 'mask'
+    result = {key: policy.get(key, 'mask' if key == 'business_context' else shown) for key in POLICY_FIELDS}
     if any(type(value) is not str or value not in {'mask', 'keep'} for value in result.values()):
         raise ValueError('INVALID_POLICY')
     department = policy.get('department', 'mask')
-    if department != 'mask':
+    if department not in ('mask', 'keep'):
         raise ValueError('INVALID_POLICY')
     result['department'] = department
     return result
@@ -388,7 +444,7 @@ def identity_value_ok(value):
             or is_identity_placeholder(value.strip()))
 
 
-def resolve_columns(rules, headers, positions, sheet, matched):
+def resolve_columns(rules, headers, positions, sheet, matched, lower=False):
     """Map column index -> 'mask'/'keep' for one table; never pick a column silently."""
     chosen = {}
     labels = [_column_label(header) for header in headers]
@@ -396,6 +452,9 @@ def resolve_columns(rules, headers, positions, sheet, matched):
         for selector in rules['parsed'][action]:
             wanted_sheet, by, value = selector
             if wanted_sheet is not None and wanted_sheet != sheet:
+                continue
+            # A column letter was chosen looking at the upper table; under a second header it may hold names.
+            if lower and by != 'header' and action != 'mask':
                 continue
             if by == 'header':
                 hits = [i for i, label in enumerate(labels) if label == value]
@@ -529,6 +588,16 @@ def audit_columns(columns, headers, policy, column_rules=None):
                 column['field'] != field or column['kind'] != kind):
             raise ValueError('INVALID_HEADERS')
         label = column['label']
+        if kind == 'value':
+            if policy['salary'] != 'keep' or label is not None and (
+                    type(label) is not str or open_label(label, departments=policy['department'] == 'keep') != label):
+                raise ValueError('INVALID_HEADERS')
+            continue
+        if kind == 'department_open':
+            if policy['department'] != 'keep' or label is not None and (
+                    type(label) is not str or not DEPARTMENT_HEADER.fullmatch(_column_label(label))):
+                raise ValueError('INVALID_HEADERS')
+            continue
         if kind == 'questionnaire_feedback':
             approved = validate_column_rules(column_rules) if column_rules is not None else None
             if (type(label) is not str or label not in FEEDBACK_HEADERS or not approved
@@ -616,6 +685,10 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None, column_rules=N
         raise ValueError('PREPARED_VALUE_INVALID')
     if 'department_label' in kinds:
         raise ValueError('PREPARED_VALUE_INVALID')
+    if 'value' in kinds and policy['salary'] != 'keep':
+        raise ValueError('PREPARED_VALUE_INVALID')
+    if 'department_open' in kinds and policy['department'] != 'keep':
+        raise ValueError('PREPARED_VALUE_INVALID')
     if 'business_metric' in kinds and policy['salary_labels'] != 'keep':
         raise ValueError('PREPARED_VALUE_INVALID')
     if 'business_context' in kinds and policy['business_context'] != 'keep':
@@ -645,6 +718,10 @@ def audit_prepared(rows, kinds, policy=None, document_rules=None, column_rules=N
                 audit_business_context(value, policy['salary'] != 'keep')
                 continue
             if kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value):
+                continue
+            if kind == 'value' and open_value(value) == value:
+                continue
+            if kind == 'department_open' and open_department(value) == value:
                 continue
             if kind in PERIOD_LABELS and payroll_value(value, kind) == value:
                 continue
@@ -803,10 +880,21 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
     matched = set()
     with UnifiedIdentityStore() as identities:
         combined = identities.mapping
+        known, persons = set(), set()
+        for table in tables:
+            for header in table.columns:
+                entity = detect_column_entity_type(str(header))
+                if entity and entity.value not in {'salary', 'job_title'}:
+                    parts = {part.strip() for value in table[header].astype(str)
+                             for part in re.split(r'[、,，;；]', value) if len(part.strip()) >= 2}
+                    known.update(parts)
+                    if entity.value == 'employee':
+                        persons.update(parts)
         for table, info in zip(tables, table_info):
             if table.columns.duplicated().any():
                 raise ValueError('DUPLICATE_INPUT_HEADERS')
-            overrides = (resolve_columns(rules, list(table.columns), info['columns'], info['sheet'], matched)
+            overrides = (resolve_columns(rules, list(table.columns), info['columns'], info['sheet'], matched,
+                                         lower=info.get('part', 1) > 1)
                          if rules else {})
             unresolved, unparseable, virtual = [], set(), {}
             identity_error_locations = []
@@ -834,6 +922,12 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 context_label = business_context_label(header)
                 sensitive = bool(kind or confirmed_label)
                 mode = overrides.get(column_index) or (rules['echo']['others'] if rules else 'auto')
+                if info.get('hidden'):
+                    mode = 'mask'          # a second table nobody could name: no rule opens any of it
+                department_field = bool(policy['department'] == 'keep' and kind and kind.value == 'department'
+                                        and DEPARTMENT_HEADER.fullmatch(_column_label(header)))
+                if department_field and column_index not in overrides and mode == 'keep':
+                    mode = 'auto'          # already decided by the department setting
                 if mode == 'keep' and not sensitive:
                     # A harmless header can still hold names or numbers: named columns warn, the rest need a decision.
                     exposed = sum(bool(pii_identifiers.find(value, deep=True)) or pii_identifiers.names_in(value, people, name_lengths)
@@ -887,6 +981,10 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 elif mode == 'mask':
                     kinds.append(confirmed_label and 'salary' or kind.value)
                     labels.append(None)
+                elif department_field:
+                    kinds.append('department_open')
+                    labels.append(str(header).strip()[:100])
+                    preserved[column_index] = [open_department(v, persons) for v in table[header]]
                 elif context_label and policy['business_context'] == 'keep' and not confirmed_label:
                     kinds.append('business_context')
                     labels.append(context_label)
@@ -912,6 +1010,12 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                     labels.append(business_label if policy['salary_labels'] == 'keep' and
                                   (not re.search(r'\d', business_label) or policy['payroll_period'] == 'keep') else None)
                     preserved[column_index] = [salary_number(str(value)) for value in table[header]]
+                elif (policy['salary'] == 'keep' and not str(header).startswith('__unlabeled_column_')
+                      and not _IDENTIFYING_HEADER.search(str(header))
+                      and any(open_value(v, known) not in {'', HIDDEN} for v in table[header])):
+                    kinds.append('value')
+                    labels.append(open_label(header, known, policy['department'] == 'keep'))
+                    preserved[column_index] = [open_value(v, known) for v in table[header]]
                 elif policy['salary_labels'] == 'keep' and any(business_metric_value(v) != HIDDEN for v in table[header]):
                     kinds.append('business_metric')
                     labels.append('指标')
@@ -970,6 +1074,8 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 rows.append([value if not value or TOKEN.fullmatch(value) or kind == 'kept' or kind == 'identity' and identity_value_ok(value) or kind in {'number', 'salary_number'} and re.fullmatch(r'-?\d+(?:\.\d+)?', value)
                              or kind in PERIOD_LABELS and payroll_value(value, kind) == value
                              or kind == 'business_metric' and business_metric_value(value) == value
+                             or kind == 'value' and open_value(value) == value
+                             or kind == 'department_open' and open_department(value) == value
                              or kind in {'business_context', 'questionnaire_feedback'}
                              else HIDDEN for value, kind in zip(row, kinds)])
             combined = context_state.to_mapping_file()
@@ -1033,7 +1139,10 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
         migrate_dashboard(display_settings['dashboard_dir'], state)
     return {'status':'prepared', 'anonymizer_version':VERSION, 'applied_policy':policy, 'prepared_files':outputs,
             'data_rows':sum(len(rows) for _, rows, _ in staged),
-            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()) + kept_warnings
+            'review_count': len(review_tokens), 'warnings': coverage_warnings(snapshot, source.suffix.lower()) + kept_warnings + [
+                    {'code': code, 'count': count} for code, count in (
+                        ('LOWER_TABLE_FOUND', sum(not item.get('hidden', True) for item in table_info if 'part' in item)),
+                        ('LOWER_TABLE_HIDDEN', sum(bool(item.get('hidden')) for item in table_info))) if count]
                         + ([{'code': 'XLSX_SHEETS_NOT_SELECTED', 'count': skipped_sheets}] if skipped_sheets else []),
             **({'applied_column_rules': rules['echo']} if rules else {})}
 

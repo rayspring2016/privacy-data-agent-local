@@ -30,7 +30,7 @@ class BusinessFieldTests(unittest.TestCase):
         keep = safe.validate_policy({'salary_labels': 'keep'})
         safe.audit_prepared([['回款额']], ['business_metric'], keep)
         with self.assertRaisesRegex(ValueError, 'PREPARED_VALUE_INVALID'):
-            safe.audit_prepared([['回款额']], ['business_metric'], safe.validate_policy({}))
+            safe.audit_prepared([['回款额']], ['business_metric'], safe.validate_policy({'salary': 'mask'}))
 
     def test_metric_text_cannot_contain_identity_or_unrecognized_text(self):
         keep = safe.validate_policy({'salary_labels': 'keep'})
@@ -42,7 +42,7 @@ class BusinessFieldTests(unittest.TestCase):
     def test_numeric_header_labels_require_keep_and_year_policy(self):
         columns = [{'field': 'field_1_number', 'kind': 'number', 'label': '2024'}]
         with self.assertRaisesRegex(ValueError, 'INVALID_HEADERS'):
-            safe.audit_columns(columns, ['field_1_number'], safe.validate_policy({'salary': 'keep'}))
+            safe.audit_columns(columns, ['field_1_number'], safe.validate_policy({'salary': 'keep', 'payroll_period': 'mask'}))
         safe.audit_columns(columns, ['field_1_number'], safe.validate_policy({'salary': 'keep', 'payroll_period': 'keep', 'salary_labels': 'keep'}))
 
     def test_year_matrix_is_prepared_without_real_identity_store(self):

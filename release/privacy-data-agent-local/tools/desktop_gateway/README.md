@@ -4,6 +4,20 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.13 · engine 1.16.0
+
+Default change: figures (pay included), dates and fixed choices are kept, cell by cell, in columns the
+gateway cannot name (`open_value`); names, departments, customers, employee and identity numbers are
+still replaced, other text stays hidden, and columns whose header suggests an identifying number stay
+hidden. `{"salary":"mask"}` restores the strict behaviour. `{"department":"keep"}` keeps department fields
+(not columns such as 团队成员 or 部门经理) in tables. Cases live in `test_gateway_1413.py`.
+
+## Gateway 1.4.12 · engine 1.16.0
+
+Two tables stacked in one sheet are processed separately. A lower table naming at least two known fields
+gets its own header; an unclear one is hidden whole and reported (`LOWER_TABLE_HIDDEN`). Column letters
+and numbers that keep a column apply to the upper table only. Cases live in `test_gateway_1412.py`.
+
 ## Gateway 1.4.11 · engine 1.16.0
 
 A message that ties a named person to pay or appraisal figures is stopped; general pay questions

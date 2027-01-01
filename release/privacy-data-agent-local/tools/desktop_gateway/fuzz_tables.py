@@ -18,7 +18,8 @@ import excel_headers
 
 PROGRAM_ERRORS = {'GATEWAY_INTERNAL_ERROR', 'LOCAL_PRIVACY_CHECK_FAILED', 'INPUT_PARSE_FAILED', 'PREPARED_VALUE_INVALID'}
 VALUES = [None, '', 0, 1, 1.5, -3, True, '#N/A', '#REF!', dt.datetime(2026, 1, 2), dt.date(2026, 1, 2), dt.time(9),
-          dt.timedelta(hours=1), '  空格 ', '多\n行', '甲、乙', '1e5', 'nan', 'None', '合计', '/', '😀', 'a' * 3000, 10 ** 20, '0012']
+          dt.timedelta(hours=1), '  空格 ', '多\n行', '甲、乙', '1e5', 'nan', 'None', '合计', '/', '😀', 'a' * 3000, 10 ** 20, '0012',
+          '测试甲', 13800000001, '13800000001', '11010519491231000X', 'u0x@example.com', '测试部']
 HEADERS = ['工号', '姓名', '部门', '岗位', '手机号', '邮箱', '身份证号', '银行卡号', '基本工资', '绩效', '入职日期', '司龄', '备注',
            '项目', '客户名称', '发薪月份', '数量', '金额', '负责人', '城市', '评分', '车牌号', '学历', 2025, dt.datetime(2026, 1, 1),
            'Name', 'a b', '直属上级', '客户联系人', '加班费', '家庭住址']
@@ -92,8 +93,14 @@ def run(count, seed, patch):
         except Published as stop:
             staged = stop.__traceback__.tb_next.tb_frame.f_locals['staged']
             outcomes['ok'] += 1
+            for _, out_rows, out_columns in staged:      # kept figures must never carry an identity
+                for index, item in enumerate(out_columns):
+                    if item['kind'] == 'value' and any(re.search(r'测试|1380000|@|1101051949', r[index]) for r in out_rows):
+                        problems.setdefault(('LEAK', 'value column'), case)
             for column, header in enumerate(columns):
-                if header in kept or header == '基本工资' and settings.get('policy', {}).get('salary') == 'keep': continue
+                hidden_by_name = header in settings.get('column_rules', {}).get('mask', [])
+                if header in kept or (header == '基本工资' and not hidden_by_name
+                                      and settings.get('policy', {}).get('salary', 'keep') == 'keep'): continue
                 for i in range(size):
                     value = secret(header, i)
                     if value is not None and rows[i][column] == value and any(str(value) == r[column] for r in staged[0][1]):

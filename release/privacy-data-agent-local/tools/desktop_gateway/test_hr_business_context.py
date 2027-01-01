@@ -129,7 +129,8 @@ def test_context_labels_cannot_publish_arbitrary_headers():
 
 
 def test_context_does_not_implicitly_keep_salary(source, tmp_path):
-    _, row = read_result(safe.prepare(source, tmp_path / 'state', {'business_context': 'keep'}))
+    _, row = read_result(safe.prepare(source, tmp_path / 'state',
+                                      {'business_context': 'keep', 'salary': 'mask'}))
     assert row[10] != '12000' and row[11] != '64750'
 
 

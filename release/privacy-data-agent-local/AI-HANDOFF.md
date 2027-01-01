@@ -174,3 +174,37 @@ Never package local state, configuration, mappings, credentials or business data
   a kept column shows the lower table's names unmasked and without a warning.
 - Still open: the gateway and broker run on the development `.venv`; pictures pasted straight into a
   chat cannot be checked; a lone "放行" line in a forwarded chat still counts.
+
+## Gateway 1.4.12 · 2027-01-01 (deployed)
+
+- Installed; backup of 1.4.11 is `backups/gateway-20270101-144528-1798785928991080000`. Synthetic probes
+  through the installed broker and Hook passed; the broker reports 1.4.12.
+
+- Two tables stacked in one sheet are processed separately (`lower_tables` in `excel_headers.py`); an
+  unclear lower table is hidden and reported, and letter/number `keep` rules apply to the upper one only.
+- Beside a second table, repeated column names are hidden instead of stopping the file.
+- Isolated acceptance: engine 644 passed, 7 skipped; gateway 953 passed plus 52 subtests.
+- Still open: a single table with repeated column names still stops (`DUPLICATE_INPUT_HEADERS`).
+
+## 1.4.12 fix and usability finding · 2027-01-01
+
+- Fixed and reinstalled (same version): with `others: keep`, an unclear lower table was shown, names
+  included, while reporting `LOWER_TABLE_HIDDEN`. Lower headers holding years are now recognised.
+  Gateway 955 passed plus 52 subtests; engine 644 passed, 7 skipped.
+- Finding: default mode hides every column it cannot name, so real workbooks lose most metrics
+  (38 of 48 and 84 of 112 columns). `others: keep` per sheet leaves far fewer hidden but needs
+  several rounds of column decisions. Behaviour change is awaiting the user's decision.
+
+## Gateway 1.4.13 · 2027-01-01 (deployed)
+
+- Installed; backup of the fixed 1.4.12 is `backups/gateway-20270101-154733-1798789653355527000`.
+- `{"department":"keep"}` keeps department fields, not columns of people such as 团队成员 (tables only).
+- After that addition: gateway 964 passed plus 52 subtests. Synthetic probes of the installed broker passed.
+- 1.4.12 and 1.4.13 are committed on this branch, not pushed.
+
+- User decision: figures (pay included) need not be hidden; names, departments and identity numbers
+  must be. `salary`, `salary_labels` and `payroll_period` now default to `keep`; unnamed columns keep
+  figures, dates and fixed choices cell by cell (`open_value`). `{"salary":"mask"}` is the strict mode.
+- Gateway 961 passed plus 52 subtests; engine 644 passed, 7 skipped; 2000 random tables, no leak.
+- Real workbooks, hidden columns: 38 to 8 of 48, 84 to 32 of 112, 54 to 9 of 66.
+- Word/PDF preparation follows the same default, so pay amounts in documents are now shown.

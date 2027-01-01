@@ -48,9 +48,10 @@ NATIVE_APPROVAL_PROMPT = ('LOCAL_PRIVACY：本会话有受保护的原件，多�
 RULE = ('LOCAL_PRIVACY_REQUIRED：业务原件先 local_privacy.prepare_file，再 read_prepared；失败停止，不回退原文。'
         '只有用户回复“放行”才打开上传的原件，沿后续步骤，新文件不继承；“不脱敏／已脱敏／空白模板”不打开文件。'
         '代码维护、普通输出和匿名结果不触发输入预处理；未放行原件仍禁止普通工具读取。')
-USAGE = ('参数：默认 policy={"salary":"mask"}；保留列用 column_rules={"keep":["列名"],"others":"auto"}；'
+USAGE = ('参数：默认 policy={"salary":"keep"}（数字、日期、固定分类保留，姓名部门客户证件号脱敏）；用户要求薪资或数字脱敏时用 {"salary":"mask"}；部门不脱敏时加 "department":"keep"；保留列用 column_rules={"keep":["列名"],"others":"auto"}；'
          '只脱敏指定列用 column_rules={"mask":["列名"],"others":"keep"}；保留薪资用 policy={"salary":"keep"}。'
-         '列保留不等于文件放行；warnings/review_count 必须如实报告，KEPT_COLUMN_HAS_IDENTIFIERS 先确认；不支持格式停止。')
+         '列保留不等于文件放行；warnings/review_count 必须如实报告，KEPT_COLUMN_HAS_IDENTIFIERS 先确认；'
+         'LOWER_TABLE_HIDDEN 表示同一工作表下方另一张表认不出表头、已整表隐藏，要告知用户可把它拆到单独工作表；不支持格式停止。')
 MENTION_BLOCKED = ('LOCAL_PRIVACY_REQUIRED：@文件 会把原文直接附给 AI，绕过本地脱敏，本条消息已拦截。'
                    '请去掉 @，直接写文件路径后重发；确实不需要脱敏时写“路径 放行”。')
 
