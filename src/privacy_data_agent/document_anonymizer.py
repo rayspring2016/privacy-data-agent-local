@@ -16,6 +16,16 @@ from privacy_data_agent.text_anonymizer import (
     register_entities_in_text,
     replace_entities_in_text,
 )
+from privacy_data_agent.word_charts import (
+    chart_strings,
+    embedded_workbooks,
+    is_chart,
+    register_labels,
+    rewrite_chart,
+    rewrite_workbook,
+    workbook_strings,
+)
+from privacy_data_agent.workbook_anonymizer import anonymize_xlsx_bytes
 
 
 @dataclass
@@ -171,9 +181,25 @@ def _anonymize_pdf_with_pymupdf(content: bytes, seed_mapping: MappingFile | None
 
 
 def anonymize_docx_bytes(content: bytes, seed_mapping: MappingFile | None = None) -> DocumentAnonymizeResult:
-    state = AnonymizerState(seed_mapping=seed_mapping)
     doc = Document(BytesIO(content))
+    workbooks = embedded_workbooks(doc.part.package)
     parts = list(xml_parts(doc.part.package))
+
+    # Pass 0: the data behind charts. Its column headers say best who is a person.
+    mapping, masked_books = seed_mapping, []
+    for book in workbooks:
+        result = anonymize_xlsx_bytes(book.blob, seed_mapping=mapping, anonymize_salary=False)
+        mapping = result.mapping
+        masked_books.append((book, result.workbook_bytes))
+    state = AnonymizerState(seed_mapping=mapping)
+    seeded = {(e.entity_type, e.original, e.identity_key) for e in seed_mapping.entries} if seed_mapping else set()
+    state.current_entry_keys.update(
+        key for e in state.entries if (key := (e.entity_type, e.original, e.identity_key)) not in seeded)
+    for book in workbooks:
+        register_labels(workbook_strings(book.blob), state)
+    for part, root, _ in parts:
+        if is_chart(part):
+            register_labels(chart_strings(root), state)
 
     # Pass 1: register entities from every paragraph, wherever it lives.
     for _, root, _ in parts:
@@ -189,11 +215,15 @@ def anonymize_docx_bytes(content: bytes, seed_mapping: MappingFile | None = None
     for part, root, save in parts:
         if pattern:
             substitute(root, pattern, replace)
+            if is_chart(part):
+                rewrite_chart(root, pattern, replace)
         for node in root.iter():  # reviewers' names on comments and tracked changes
             for attribute in ("author", "initials"):
                 if node.get(W + attribute):
                     node.set(W + attribute, "匿名")
         save()
+    for book, masked in masked_books:
+        book._blob = rewrite_workbook(masked, pattern, replace) if pattern else masked
     for part in doc.part.package.iter_parts():
         for relation in part.rels.values():
             if relation.is_external:

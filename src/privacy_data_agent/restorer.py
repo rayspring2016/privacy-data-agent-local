@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from privacy_data_agent.models import MappingFile
+from privacy_data_agent.word_charts import is_chart, rewrite_chart
 from privacy_data_agent.workbook_metadata import replace_sheet_lists, replace_workbook_metadata
 from privacy_data_agent.workbook_names import rename_xlsx_sheets
 
@@ -81,9 +82,16 @@ def _restore_ooxml(document, mapping: MappingFile) -> bytes:
     from privacy_data_agent.ooxml_text import substitute, xml_parts
 
     state = _STATE.get() or _RestoreState(mapping)
-    for _, root, save in xml_parts(document.part.package):
-        if substitute(root, state.pattern, state.replace):
+    for part, root, save in xml_parts(document.part.package):
+        changed = substitute(root, state.pattern, state.replace)
+        if is_chart(part):
+            changed |= rewrite_chart(root, state.pattern, state.replace)
+        if changed:
             save()
+    for part in document.part.package.iter_parts():
+        # Chart data of a Word file; other embedded objects were never anonymised.
+        if str(part.partname).startswith("/word/embeddings/") and part.blob[:2] == b"PK":
+            part._blob = _restore_xlsx(part.blob, mapping)
     properties = document.core_properties
     for field in ("title", "subject", "keywords", "comments", "category"):
         value = getattr(properties, field)

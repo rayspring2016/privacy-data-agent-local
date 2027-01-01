@@ -21,7 +21,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 APP = Path.home() / '.local/share/ai-file-privacy-app'
-VERSION = '1.16.1'
+VERSION = '1.16.2'
 RUNTIME = 'v' + VERSION
 GATEWAY_FILES = ['pii_identifiers.py', 'desktop_hook.py', 'desktop_privacy.py', 'safe_files.py', 'excel_headers.py', 'document_gateway.py', 'local_restore_excel.py']
 

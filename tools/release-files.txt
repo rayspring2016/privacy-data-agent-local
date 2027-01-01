@@ -42,6 +42,7 @@ src/privacy_data_agent/restorer.py
 src/privacy_data_agent/text_anonymizer.py
 src/privacy_data_agent/web_app.py
 src/privacy_data_agent/web_helpers.py
+src/privacy_data_agent/word_charts.py
 src/privacy_data_agent/workbook_anonymizer.py
 src/privacy_data_agent/workbook_identifiers.py
 src/privacy_data_agent/workbook_metadata.py

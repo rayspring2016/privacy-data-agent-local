@@ -245,3 +245,9 @@ Never package local state, configuration, mappings, credentials or business data
 - Name masking only: role headers (`_PERSON_ROLE_RE`), CSV remark backfill, guarded surnames and three-character
   names in running text (`text_anonymizer.py`), same-document backfill, `person_like` for column names,
   birth and staff-number headers, title rows above a CSV header.
+
+## Engine 1.16.2 · 2027-01-01
+
+- `word_charts.py`: chart workbooks and chart caches in DOCX are masked and restored with the body text. Other
+  embedded objects stop the export. The gateway already refuses any DOCX with embeddings.
+- Gateway 1.4.18 only points at the new engine. Installing it makes running MCP brokers need a restart.
