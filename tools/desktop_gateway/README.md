@@ -4,6 +4,19 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.15 · engine 1.16.0
+
+Repeated column names no longer stop a table: each is told apart by position (`金额（E列）`) and judged by
+the written name. A masking rule by that name covers all of them; keeping one needs its letter.
+Cases live in `test_gateway_1415.py`.
+
+## Gateway 1.4.14 · engine 1.16.0
+
+A first wide row made only of words, with figures right under it, is taken as the header without
+asking, so item names such as 基本工资 or 合计 in later rows no longer compete with it. A later row
+naming two known fields, numeric column names and two-level headers still ask. Cases live in
+`test_gateway_1414.py`; tests can no longer open a native window.
+
 ## Gateway 1.4.13 · engine 1.16.0
 
 Default change: figures (pay included), dates and fixed choices are kept, cell by cell, in columns the

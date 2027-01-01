@@ -101,6 +101,15 @@ def column_name(number):
     return name
 
 
+def distinct(headers, letters):
+    """Tell repeated column names apart by position: "金额" in E becomes "列E·金额".
+
+    The mark goes in front so name, department and identity rules keep matching the words themselves.
+    """
+    return [f'列{letters[i]}·{name}' if name and headers.count(name) > 1 else name
+            for i, name in enumerate(headers)]
+
+
 def header_error(code, reason, sheet, rows=(), **extra):
     """Structure only (sheet ordinal, row numbers, counts): never titles or cell text."""
     error = ValueError(code)
@@ -187,6 +196,29 @@ def workbook_tables(workbook, known_header, selection=None):
         def plausible(index):
             return broad(index) and rival_above(index) is None
 
+        def words_only(index):
+            return (all(map(label_cell, headers_at(index)))
+                    and not any(figure(v) for v in rows[index] if not blank(v)))
+
+        def data_row(index):
+            # Mostly figures that could not themselves be column names (years, dates, 1-2-3).
+            cells = [v for v in rows[index] if not blank(v)]
+            figures = [v for v in cells if figure(v)]
+            if len(figures) * 5 < len(cells) * 2 or len({h for h in headers_at(index) if h and known_header(h)}) >= 2:
+                return False
+            numbers = [float(label(v).replace(',', '').rstrip('%')) for v in figures if NUMBER.fullmatch(label(v))]
+            if not numbers or all(n.is_integer() and 1990 <= n <= 2100 for n in numbers):
+                return False
+            return len(numbers) < 2 or any(later - earlier != 1 for earlier, later in zip(numbers, numbers[1:]))
+
+        def plain_header(index):
+            if widths[index] < 2 or index + 1 >= end or not words_only(index) or not data_row(index + 1):
+                return False
+            # A second row of field names further down (a summary block above the real header) still asks.
+            return not any(broad(i) and words_only(i)
+                           and len({h for h in headers_at(i) if h and known_header(h)}) >= 2
+                           for i in range(index + 1, min(50, end)))
+
         def recognized(index):
             return sum(bool(h) and label_cell(h) and bool(known_header(h)) for h in headers_at(index))
 
@@ -233,7 +265,13 @@ def workbook_tables(workbook, known_header, selection=None):
                     offered = {item[1] for item in winners}
                     offered |= {next(i for i in range(end) if broad(i)), rival_above(winners[0][1])}
                     winners = [((0, 0), i, headers_at(i)) for i in sorted(offered - {None})]
-            if missing and lower:
+            if reason:
+                # A first wide row of words with figures right under it is the header: item names in the
+                # rows below ("基本工资", "合计") are data and no longer make it a question.
+                first = next((i for i in range(end) if broad(i) and widths[i] >= 2), None)
+                if first is not None and plausible(first) and plain_header(first):
+                    winners, reason = [((0, 0), first, headers_at(first))], None
+            if reason and missing and lower:
                 # Offer rows that could name columns, not every row of the upper table.
                 likely = [((0, 0), i, headers_at(i)) for i in range(end)
                           if broad(i) and all(map(label_cell, headers_at(i))) and not data_like(headers_at(i))]
@@ -246,16 +284,9 @@ def workbook_tables(workbook, known_header, selection=None):
                                        ordinal, summary(item[1] for item in (winners[:5] if missing else winners)))
                 winners = [winners[chosen]]
             _, index, selected = winners[0]
-        named = [h for h in selected if h]
-        shown = selected
-        if lower:
-            # Beside a second table, repeated names are hidden rather than stopping the whole file.
-            shown = tuple('' if selected.count(h) > 1 else h for h in selected)
-        elif len(set(named)) != len(named):
-            raise header_error('DUPLICATE_INPUT_HEADERS', 'DUPLICATE_LABELS', ordinal, summary([index]),
-                               columns=[column_name(used[i]+1) for i, h in enumerate(selected)
-                                        if h and selected.count(h) > 1][:50])
-        headers = [h or f'__unlabeled_column_{used[i]+1}' for i, h in enumerate(shown)]
+        letters = [column_name(number+1) for number in used]
+        headers = [h or f'__unlabeled_column_{used[i]+1}'
+                   for i, h in enumerate(distinct(list(selected), letters))]
         if len(set(headers)) != len(headers):
             raise ValueError('DUPLICATE_INPUT_HEADERS')
         data = [row for row in rows[index+1:end] if tuple(label(v) for v in row) != selected]
@@ -265,10 +296,9 @@ def workbook_tables(workbook, known_header, selection=None):
         for part, (top, certain) in enumerate(lower):
             bottom = lower[part+1][0] if part + 1 < len(lower) else len(rows)
             own = headers_at(top)
-            named = [h for h in own if h]
-            certain = certain and len(set(named)) == len(named)
             # An uncertain second table keeps no column names, so every column of it stays hidden.
-            headers = [h if h and certain else f'__unlabeled_column_{used[i]+1}' for i, h in enumerate(own)]
+            headers = [h if h and certain else f'__unlabeled_column_{used[i]+1}'
+                       for i, h in enumerate(distinct(list(own), letters))]
             data = [row for row in rows[top+1 if certain else top:bottom]
                     if not certain or tuple(label(v) for v in row) != own]
             yield headers, data, {'sheet': sheet.title, 'columns': columns, 'part': part + 2, 'hidden': not certain}

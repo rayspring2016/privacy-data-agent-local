@@ -208,3 +208,26 @@ Never package local state, configuration, mappings, credentials or business data
 - Gateway 961 passed plus 52 subtests; engine 644 passed, 7 skipped; 2000 random tables, no leak.
 - Real workbooks, hidden columns: 38 to 8 of 48, 84 to 32 of 112, 54 to 9 of 66.
 - Word/PDF preparation follows the same default, so pay amounts in documents are now shown.
+
+## Gateway 1.4.14 · 2027-01-01 (source only, not deployed or committed)
+
+- User decision: a first wide row of words with a data row right under it is the header, without
+  asking (`plain_header` in `excel_headers.py`). Years, dates and 1-2-3 under it still ask.
+- Tests fail if anything tries to open a native window (`no_real_windows` in `conftest.py`).
+- Codex tested 1.4.13 (about 270 inputs): no identity leak; this header case was its one finding.
+- Gateway 976 passed plus 52 subtests; engine 644 passed, 7 skipped. Over 31 real sheets, sheets
+  needing a window went from 3 to 1; no other header choice changed.
+- Still open: 8 of those 31 sheets stop on repeated column names.
+
+## Gateway 1.4.15 · 2027-01-01 (deployed and committed, not pushed; includes 1.4.14)
+
+- Installed; backup of 1.4.13 is `backups/gateway-20270101-161659-1798791419064220000`.
+- Open, present since 1.4.9: columns named exactly as in `NUMERIC` (金额, 数量, 销售额, ...) show their
+  figures even with `salary: mask`. Awaiting the user's decision.
+
+- Repeated column names are told apart by position and judged by the written name (`distinct`,
+  `plain_header`); a mask rule by name covers all of them, keeping one needs its letter.
+- Numeric column names (金额, 数量) are shown when salary is kept; before they had no label.
+- Gateway 988 passed plus 52 subtests; engine 644 passed, 7 skipped. 3000 random tables with
+  repeated headers, no leak. 31 real sheets: 31 processed (23 with 1.4.13), no name in opened cells.
+- Two identity columns with different values on one row can still ask for review.

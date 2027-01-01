@@ -275,6 +275,20 @@ def open_department(value, people=frozenset()):
     return text
 
 
+_POSITION_MARK = re.compile(r'^列([A-Z]{1,3})·')
+_POSITION_NOTE = re.compile(r'（[A-Z]{1,3}列）$')
+
+
+def plain_header(name):
+    """The column name as written in the file, without the mark that told repeats apart."""
+    return _POSITION_MARK.sub('', str(name))
+
+
+def position_note(name):
+    found = _POSITION_MARK.match(str(name))
+    return f'（{found[1]}列）' if found else ''
+
+
 def open_label(header, known=frozenset(), departments=False):
     """A column name the model may see: never one that could be a person or a department."""
     text = str(header).strip()
@@ -447,7 +461,7 @@ def identity_value_ok(value):
 def resolve_columns(rules, headers, positions, sheet, matched, lower=False):
     """Map column index -> 'mask'/'keep' for one table; never pick a column silently."""
     chosen = {}
-    labels = [_column_label(header) for header in headers]
+    labels = [_column_label(plain_header(header)) for header in headers]
     for action in ('mask', 'keep', 'identity'):
         for selector in rules['parsed'][action]:
             wanted_sheet, by, value = selector
@@ -462,19 +476,20 @@ def resolve_columns(rules, headers, positions, sheet, matched, lower=False):
                 hits = [i for i, number in enumerate(positions) if _column_letter(number) == value]
             else:
                 hits = [i for i, number in enumerate(positions) if number == value]
-            if len(hits) > 1:
+            if len(hits) > 1 and not (by == 'header' and action == 'mask'):
                 raise ValueError('COLUMN_AMBIGUOUS')
             if not hits:
                 continue
             matched.add(selector)
-            if hits[0] in chosen:
-                raise ValueError('INVALID_COLUMN_RULES')
-            if selector in rules.get('feedback_selectors', set()):
-                chosen[hits[0]] = 'questionnaire_feedback'
-            elif action == 'identity' and selector in rules.get('id_authority', set()):
-                chosen[hits[0]] = 'identity_by_id'
-            else:
-                chosen[hits[0]] = action
+            for hit in hits:
+                if hit in chosen:
+                    raise ValueError('INVALID_COLUMN_RULES')
+                if selector in rules.get('feedback_selectors', set()):
+                    chosen[hit] = 'questionnaire_feedback'
+                elif action == 'identity' and selector in rules.get('id_authority', set()):
+                    chosen[hit] = 'identity_by_id'
+                else:
+                    chosen[hit] = action
     return chosen
 
 
@@ -588,6 +603,8 @@ def audit_columns(columns, headers, policy, column_rules=None):
                 column['field'] != field or column['kind'] != kind):
             raise ValueError('INVALID_HEADERS')
         label = column['label']
+        if type(label) is str and kind not in {'kept', 'questionnaire_feedback'}:
+            label = _POSITION_NOTE.sub('', label)
         if kind == 'value':
             if policy['salary'] != 'keep' or label is not None and (
                     type(label) is not str or open_label(label, departments=policy['department'] == 'keep') != label):
@@ -849,10 +866,15 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
     if source.suffix.lower() == '.csv':
         # pandas silently renames duplicate headers ("项目" -> "项目.1"); check the raw header row.
         raw_headers = next(csv.reader(io.StringIO(snapshot.decode('utf-8-sig'), newline='')), [])
-        named = [h.strip() for h in raw_headers if h.strip()]
-        if len(set(named)) != len(named):
-            raise ValueError('DUPLICATE_INPUT_HEADERS')
         frame = pd.read_csv(io.BytesIO(snapshot), dtype=str, keep_default_na=False)
+        named = [h.strip() for h in raw_headers]
+        if len({h for h in named if h}) != len([h for h in named if h]):
+            if len(named) != len(frame.columns):
+                raise ValueError('DUPLICATE_INPUT_HEADERS')
+            import excel_headers
+            frame.columns = [new if new != old else column for column, old, new in zip(
+                frame.columns, named,
+                excel_headers.distinct(named, [excel_headers.column_name(i+1) for i in range(len(named))]))]
         tables.append(frame)
         table_info.append({'sheet': None, 'columns': list(range(1, len(frame.columns) + 1))})
     else:
@@ -883,7 +905,7 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
         known, persons = set(), set()
         for table in tables:
             for header in table.columns:
-                entity = detect_column_entity_type(str(header))
+                entity = detect_column_entity_type(plain_header(header))
                 if entity and entity.value not in {'salary', 'job_title'}:
                     parts = {part.strip() for value in table[header].astype(str)
                              for part in re.split(r'[、,，;；]', value) if len(part.strip()) >= 2}
@@ -901,7 +923,7 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
             identity_error_count = 0
             aliases, people = set(), set()
             for header in table.columns:
-                entity = detect_column_entity_type(str(header))
+                entity = detect_column_entity_type(plain_header(header))
                 if entity and entity.value not in {'salary', 'job_title'}:
                     for value in table[header]:
                         parts = [part.strip() for part in re.split(r'[、,，;；]', str(value)) if part.strip()]
@@ -911,21 +933,22 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
             kinds = []
             labels, preserved = [], {}
             for column_index, header in enumerate(table.columns):
-                label = str(header).strip().lower()
-                confirmed_label = financial_label(header)
-                business_label = business_number_label(header)
-                period = payroll_kind(header)
+                name, note = plain_header(header), position_note(header)
+                label = name.strip().lower()
+                confirmed_label = financial_label(name)
+                business_label = business_number_label(name)
+                period = payroll_kind(name)
                 if period == 'payroll_month' and policy['payroll_period'] == 'keep' and any(
                         payroll_value(value, 'payroll_period') not in {'', HIDDEN} for value in table[header]):
                     period = 'payroll_period'
-                kind = detect_column_entity_type(str(header)) or detect_optional_column_entity_type(str(header))
-                context_label = business_context_label(header)
+                kind = detect_column_entity_type(name) or detect_optional_column_entity_type(name)
+                context_label = business_context_label(name)
                 sensitive = bool(kind or confirmed_label)
                 mode = overrides.get(column_index) or (rules['echo']['others'] if rules else 'auto')
                 if info.get('hidden'):
                     mode = 'mask'          # a second table nobody could name: no rule opens any of it
                 department_field = bool(policy['department'] == 'keep' and kind and kind.value == 'department'
-                                        and DEPARTMENT_HEADER.fullmatch(_column_label(header)))
+                                        and DEPARTMENT_HEADER.fullmatch(_column_label(name)))
                 if department_field and column_index not in overrides and mode == 'keep':
                     mode = 'auto'          # already decided by the department setting
                 if mode == 'keep' and not sensitive:
@@ -963,12 +986,12 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                     table[header] = HIDDEN
                 elif mode == 'questionnaire_feedback':
                     kinds.append('questionnaire_feedback')
-                    labels.append(str(header).strip())
+                    labels.append(name.strip() + note)
                     preserved[column_index] = table[header].astype(str).tolist()
                     table[header] = HIDDEN
                 elif mode == 'keep':
                     kinds.append('kept')
-                    labels.append(str(header).strip()[:100] or None)
+                    labels.append(name.strip()[:100] + note or None)
                     preserved[column_index] = table[header].astype(str).tolist()
                     # The kept text comes back from `preserved`. Ids, emails and id numbers stay for person matching;
                     # a shared placeholder here would make every row look like the same employee.
@@ -983,11 +1006,11 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                     labels.append(None)
                 elif department_field:
                     kinds.append('department_open')
-                    labels.append(str(header).strip()[:100])
+                    labels.append(name.strip()[:100] + note)
                     preserved[column_index] = [open_department(v, persons) for v in table[header]]
                 elif context_label and policy['business_context'] == 'keep' and not confirmed_label:
                     kinds.append('business_context')
-                    labels.append(context_label)
+                    labels.append(context_label + note)
                     preserved[column_index] = table[header].astype(str).tolist()
                     table[header] = HIDDEN
                 elif period and policy['payroll_period'] == 'keep':
@@ -997,24 +1020,26 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
                 elif kind or confirmed_label:
                     entity = 'salary' if confirmed_label else kind.value
                     keep_amount = (entity == 'salary' and policy['salary'] == 'keep' and not re.search(
-                        r'卡|账号|账户|标识|证件|手机号|电话|邮箱|编号|工号|account|card|phone|email|(?:^|_)id(?:$|_)', str(header), re.I))
+                        r'卡|账号|账户|标识|证件|手机号|电话|邮箱|编号|工号|account|card|phone|email|(?:^|_)id(?:$|_)', name, re.I))
                     kinds.append('salary_number' if keep_amount else entity)
-                    labels.append(confirmed_label if policy['salary_labels'] == 'keep' and entity == 'salary' else None)
+                    labels.append(confirmed_label + note if confirmed_label and policy['salary_labels'] == 'keep'
+                                  and entity == 'salary' else None)
                     if keep_amount:
                         preserved[column_index] = [salary_number(str(value)) for value in table[header]]
-                elif str(header).strip().lower() in NUMERIC:
+                elif label in NUMERIC and policy['salary'] != 'keep':     # otherwise shown by name below
                     kinds.append('number')
                     labels.append(None)
                 elif business_label and policy['salary'] == 'keep':
                     kinds.append('number')
-                    labels.append(business_label if policy['salary_labels'] == 'keep' and
+                    labels.append(business_label + note if policy['salary_labels'] == 'keep' and
                                   (not re.search(r'\d', business_label) or policy['payroll_period'] == 'keep') else None)
                     preserved[column_index] = [salary_number(str(value)) for value in table[header]]
-                elif (policy['salary'] == 'keep' and not str(header).startswith('__unlabeled_column_')
-                      and not _IDENTIFYING_HEADER.search(str(header))
+                elif (policy['salary'] == 'keep' and not name.startswith('__unlabeled_column_')
+                      and not _IDENTIFYING_HEADER.search(name)
                       and any(open_value(v, known) not in {'', HIDDEN} for v in table[header])):
                     kinds.append('value')
-                    labels.append(open_label(header, known, policy['department'] == 'keep'))
+                    shown = open_label(name, known, policy['department'] == 'keep')
+                    labels.append(shown and shown + note)
                     preserved[column_index] = [open_value(v, known) for v in table[header]]
                 elif policy['salary_labels'] == 'keep' and any(business_metric_value(v) != HIDDEN for v in table[header]):
                     kinds.append('business_metric')

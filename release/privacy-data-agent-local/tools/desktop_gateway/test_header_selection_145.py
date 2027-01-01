@@ -207,10 +207,9 @@ def test_reply_carries_structure_but_no_cell_text_or_titles(tmp_path, dialog, mo
         assert secret not in text
 
 
-def test_duplicate_labels_report_row_and_columns(tmp_path, dialog):
-    code, found = refuse(tmp_path, xlsx(tmp_path, [['提交人', '备注', '备注'], ['测试员1', '甲', '乙']]))
-    assert code == 'DUPLICATE_INPUT_HEADERS'
-    assert found['columns'] == ['B', 'C'] and found['rows'][0]['row'] == 1
+def test_duplicate_labels_no_longer_stop_the_file(tmp_path, dialog):
+    result, pages = prepare(tmp_path, xlsx(tmp_path, [['提交人', '备注', '备注'], ['测试员1', '甲', '乙']]))
+    assert result['data_rows'] == 1 and len(pages[0]['columns']) == 3
 
 
 def test_missing_linked_and_unsupported_inputs_differ(tmp_path):

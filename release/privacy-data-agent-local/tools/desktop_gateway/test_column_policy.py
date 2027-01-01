@@ -112,10 +112,10 @@ def test_bad_selectors_never_pick_silently(tmp_path, rules, code):
     assert error.value.args[0] == code
 
 
-def test_duplicate_headers_still_rejected(tmp_path):
+def test_keeping_one_of_two_same_named_columns_is_still_a_question(tmp_path):
     with pytest.raises(ValueError) as error:
         run(make_csv(tmp_path, [['项目', '项目'], ['a', 'b']]), tmp_path, {'keep': ['项目']})
-    assert error.value.args[0] == 'DUPLICATE_INPUT_HEADERS'
+    assert error.value.args[0] == 'COLUMN_AMBIGUOUS'
 
 
 def test_category_keep_still_works_without_column_rules(tmp_path):

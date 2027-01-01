@@ -13,7 +13,7 @@ class HeaderSelectionTests(unittest.TestCase):
         sheet.title = 'Synthetic only'
         sheet.append(['费用', '金额'])
         if ambiguous:
-            sheet.append(['工资', 123])
+            sheet.append(['工资', '合成说明'])
         else:
             sheet.append(['测试项目', 123])
         return book
@@ -26,7 +26,7 @@ class HeaderSelectionTests(unittest.TestCase):
         # Equal scores reproduce a label-column summary, without real data.
         with patch.object(excel_headers, 'choose_header_locally', return_value=0, create=True) as choose:
             tables = list(excel_headers.workbook_tables(book, lambda v: v in {'费用', '工资'}))
-        self.assertEqual([table[:2] for table in tables], [(['费用', '金额'], [('工资', 123)])])
+        self.assertEqual([table[:2] for table in tables], [(['费用', '金额'], [('工资', '合成说明')])])
         choose.assert_called_once()
 
     def test_cancel_does_not_publish_or_guess(self):
@@ -41,13 +41,13 @@ class HeaderSelectionTests(unittest.TestCase):
         self.assertEqual(len(tables), 1)
         choose.assert_not_called()
 
-    def test_confirmed_header_still_rejects_duplicate_columns(self):
+    def test_confirmed_header_tells_duplicate_columns_apart(self):
         book = Workbook()
         book.active.append(['费用', '费用'])
         book.active.append(['工资', '工资'])
         with patch.object(excel_headers, 'choose_header_locally', return_value=0, create=True):
-            with self.assertRaisesRegex(ValueError, '^DUPLICATE_INPUT_HEADERS$'):
-                list(excel_headers.workbook_tables(book, lambda v: v in {'费用', '工资'}))
+            tables = list(excel_headers.workbook_tables(book, lambda v: v in {'费用', '工资'}))
+        self.assertEqual(tables[0][0], ['列A·费用', '列B·费用'])
 
     def test_multiple_sheets_are_retained(self):
         book = self.workbook(False)
@@ -62,7 +62,7 @@ class HeaderSelectionTests(unittest.TestCase):
         book.active.append([])
         book.active.append(['费用', '金额'])
         book.active.append([])
-        book.active.append(['工资', 123])
+        book.active.append(['工资', '合成说明'])
         with patch.object(excel_headers, 'choose_header_locally', return_value=0) as choose:
             list(excel_headers.workbook_tables(book, lambda v: v in {'费用', '工资'}))
         self.assertEqual([item[0] for item in choose.call_args.args[1]], [2, 4])
@@ -77,16 +77,16 @@ class HeaderSelectionTests(unittest.TestCase):
     def test_unrecognized_headers_can_be_confirmed_locally(self):
         book = Workbook()
         book.active.append(['分类', '2024年', '2025年'])
-        book.active.append(['项目A', 100, 200])
+        book.active.append(['项目A', '甲', '乙'])
         with patch.object(excel_headers, 'choose_header_locally', return_value=0) as choose:
             tables = list(excel_headers.workbook_tables(book, lambda v: False))
-        self.assertEqual([table[:2] for table in tables], [(['分类', '2024年', '2025年'], [('项目A', 100, 200)])])
+        self.assertEqual([table[:2] for table in tables], [(['分类', '2024年', '2025年'], [('项目A', '甲', '乙')])])
         choose.assert_called_once()
 
     def test_unrecognized_headers_cancel_stops_processing(self):
         book = Workbook()
         book.active.append(['分类', '2024年'])
-        book.active.append(['项目A', 100])
+        book.active.append(['项目A', '甲'])
         with patch.object(excel_headers, 'choose_header_locally', return_value=None):
             with self.assertRaisesRegex(ValueError, '^EXCEL_HEADER_NOT_FOUND$'):
                 list(excel_headers.workbook_tables(book, lambda v: False))

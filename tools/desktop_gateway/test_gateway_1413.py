@@ -78,9 +78,7 @@ def test_a_name_or_id_inside_a_numeric_column_stays_hidden(tmp_path):
     assert not any(value in shown for value in ('张测甲', '1101051949'))
 
 
-def test_a_total_row_does_not_turn_a_number_column_into_labels(tmp_path, monkeypatch):
-    import excel_headers                                     # this shape asks for the header row
-    monkeypatch.setattr(excel_headers, 'choose_header_locally', lambda sheet, candidates: 0)
+def test_a_total_row_does_not_turn_a_number_column_into_labels(tmp_path):
     _, _, shown = run(tmp_path, ['项目归属', '发生值'], [['基本工资', 100], ['绩效工资', 200], ['合计', '合计']],
                       policy={'salary': 'keep'})
     assert '100' in shown and '200' in shown
