@@ -72,6 +72,7 @@ tools/desktop_gateway/test_document_gateway_1158.py
 tools/desktop_gateway/test_document_preparation.py
 tools/desktop_gateway/test_excel_headers.py
 tools/desktop_gateway/test_gateway_133.py
+tools/desktop_gateway/test_gateway_1411.py
 tools/desktop_gateway/test_gateway_143_regressions.py
 tools/desktop_gateway/test_gateway_144_file_protection.py
 tools/desktop_gateway/test_gateway_146_generated_files.py

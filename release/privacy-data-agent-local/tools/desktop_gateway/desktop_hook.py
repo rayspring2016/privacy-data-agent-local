@@ -40,23 +40,23 @@ DISPLAY_MARKER = Path.home() / '.local/share/ai-file-privacy/private/local-displ
 LOCAL_RULE = 'LOCAL_DISPLAY_ONLY：还原名称、私密显示文件及截图不得进入 AI；本机私密窗口运行时禁止 AI 电脑控制和截图。仅可分析匿名预览或网关脱敏输出。'
 TOOLS = {'mcp__local_privacy__prepare_file', 'mcp__local_privacy__read_prepared'}
 UNOPENED_REASON = ('LOCAL_PRIVACY_REQUIRED：{name} 尚未脱敏或放行。要生成结果请换一个新文件名；'
-                   '需要读取它时先走网关，或单独一行写“完整路径 放行”。')
+                   '需要读取它时先走网关，或请用户上传该文件后回复“放行”。')
 NO_FILE_TOOLS = {'ToolSearch', 'AskUserQuestion', 'send_message', 'collaborationsend_message'}
 NATIVE_APPROVAL_PROMPT = ('LOCAL_PRIVACY：本会话有受保护的原件，多数 shell 命令会在隔离环境执行，无法嵌套在 Codex 沙箱内。'
                           '发出这类命令时直接带 sandbox_permissions="require_escalated" 走原生审批，隔离仍然生效；'
                           'pwd、读取代码文件等只读检查无需提权。')
 RULE = ('LOCAL_PRIVACY_REQUIRED：业务原件先 local_privacy.prepare_file，再 read_prepared；失败停止，不回退原文。'
-        '明确“放行／不脱敏／已脱敏／空白模板”只对指定文件生效并沿后续步骤，新文件不继承。'
+        '只有用户回复“放行”才打开上传的原件，沿后续步骤，新文件不继承；“不脱敏／已脱敏／空白模板”不打开文件。'
         '代码维护、普通输出和匿名结果不触发输入预处理；未放行原件仍禁止普通工具读取。')
 USAGE = ('参数：默认 policy={"salary":"mask"}；保留列用 column_rules={"keep":["列名"],"others":"auto"}；'
          '只脱敏指定列用 column_rules={"mask":["列名"],"others":"keep"}；保留薪资用 policy={"salary":"keep"}。'
          '列保留不等于文件放行；warnings/review_count 必须如实报告，KEPT_COLUMN_HAS_IDENTIFIERS 先确认；不支持格式停止。')
 MENTION_BLOCKED = ('LOCAL_PRIVACY_REQUIRED：@文件 会把原文直接附给 AI，绕过本地脱敏，本条消息已拦截。'
-                   '请去掉 @，直接写文件路径后重发；确实不需要脱敏时写“路径 不脱敏”。')
+                   '请去掉 @，直接写文件路径后重发；确实不需要脱敏时写“路径 放行”。')
 
 
 PASTE_BLOCKED = ('LOCAL_PRIVACY_REQUIRED：消息正文里有疑似个人信息，发送后无法脱敏，本条已拦截。请把内容存成 .xlsx/.csv/.docx 后发文件路径；'
-                 '确实不需要脱敏时，在消息里自己写上“不脱敏”再发。发现：')
+                 '确实要发，在消息里单独写一句“放行”再发。发现：')
 
 
 def privacy_context_signature(value):
@@ -73,7 +73,44 @@ def privacy_context_signature(value):
     }
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 KIND_NAMES = {'id_number': '身份证号', 'bank_account': '银行卡号', 'phone': '电话', 'email': '邮箱',
-              'credit_code': '信用代码', 'chat_account': '微信/QQ', 'birth_date': '出生日期'}
+              'credit_code': '信用代码', 'chat_account': '微信/QQ', 'birth_date': '出生日期',
+              'person_record': '个人薪酬/考核记录'}
+
+
+# Personal pay data is a named person beside an amount, not the word "salary": policy questions pass.
+_SURNAMES = ('王李张刘陈杨黄赵吴周徐孙朱胡郭林何高罗郑梁谢宋唐韩冯邓曹彭曾肖萧董袁潘蒋蔡杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范'
+             '廖贾夏韦邹孟熊秦邱薛侯顾郝龚邵戴')
+_NOT_NAMES = ('高温|高级|高管|高薪|高于|高低|高峰|高层|高效|高额|高出|周期|周末|周边|周年|周薪|周工|苏州|苏南|苏北|程序|程度|'
+              '任职|任务|任何|任意|张贴|王牌|何时|何种|何况|罗列|郑州|曾经|唐山|夏季|夏天|杜绝|董事|董监|董办|范围|范畴|顾问|顾客|'
+              '胡乱|陆续|孙子|黄金|林业|钟点|韩国|宋体|梁柱|沈阳|姜黄|王者|张数|李子|叶子|吴语|周岁|周一|周二|周三|周四|周五')
+_NAME = (r'(?!' + _NOT_NAMES + r')[' + _SURNAMES + r'](?:总|姐|哥|老师|'
+         r'[^\W\d_A-Za-z的在是了和与及或就都也把被让给对按从到向比等其每各本该此这那些个人员部门岗位级别薪资工底奖金月年日时元万公司团队组经理监管专师现今目当税固基应实最平]{1,2})')
+_BOUNDARY = (r'(?:^|(?<=[\s，,。；;：:、（(！!？?“"|])|(?<=员工)|(?<=同事)|(?<=候选人)|(?<=帮)|(?<=给)|(?<=把)|'
+             r'(?<=看下)|(?<=看看))')
+_PAY = r'(?:月薪|底薪|工资|薪资|年薪|薪酬|奖金|年终奖|提成|绩效工资|年包|总包)'
+_AMOUNT_SAID = r'[^\n\d，,。；;]{0,6}(?:\d+(?:\.\d+)?\s*[kKwW万千]|\d{3,}(?!\d*\s*[年月人个]))'
+_NAMED_PAY = (_BOUNDARY + _NAME + r'(?:的|现在|目前|当前|本月|今年|去年|每月|税前|税后|是|固定|基本|[ \t：:，,]){0,4}'
+              + _PAY + _AMOUNT_SAID)
+_NAMED_ROW = r'^[ \t]*(?:\d{1,3}[.、)）]\s*)?' + _NAME + r'(?=[ \t,，|:：])[^\n]*?\d{3,}'
+_NAME_HEADER = r'(?:员工)?(?:姓名|名字|工号|员工号)|员工'
+_PERSON_FACT = r'月薪|年薪|薪资|工资|薪酬|底薪|奖金|绩效|考核|身份证号?|手机号?|银行卡号?'
+
+
+def personal_records(text):
+    """How many places tie a particular person to pay or appraisal data; 0 for general questions."""
+    named = len(re.findall(_NAMED_PAY, text, re.M))
+    rows = len(re.findall(_NAMED_ROW, text, re.M))
+    table = 0
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        cells = [c for c in re.split(r'[\t|,，]+|\s{1,}', line.strip()) if c]
+        if (any(re.fullmatch(_NAME_HEADER, c) for c in cells)
+                and any(re.fullmatch(r'(?:' + _PERSON_FACT + r')(?:[（(][^）)]*[）)])?', c) for c in cells)):
+            table = sum(bool(re.search(r'\d', later)) for later in lines[index + 1:])
+            break
+    labelled = int(bool(re.search(r'(?:姓名|员工)\s*[:：=]\s*' + _NAME, text)
+                        and re.search(_PAY + _AMOUNT_SAID, text)))
+    return max(named, rows if rows >= 2 else 0, table, labelled)
 
 
 def pasted_identifiers(prompt):
@@ -89,8 +126,146 @@ def pasted_identifiers(prompt):
     for _, _, kind, _ in finder.find(text): counts[kind] = counts.get(kind, 0) + 1
     # One or two addresses are ordinary in logs and signatures; a list of them is not.
     if counts.get('email', 0) < 3: counts.pop('email', None)
-    if not counts or re.search(NO_PRIVACY, request_text(prompt), re.I) and not hedged_authorization(prompt): return {}
+    records = personal_records(text)
+    if records: counts['person_record'] = records
+    if not counts or says_release(prompt): return {}
+    if re.search(NO_PRIVACY, request_text(prompt), re.I) and not hedged_authorization(prompt): return {}
     return {KIND_NAMES[kind]: count for kind, count in counts.items()}
+
+
+# Formats that are not business files by suffix: held only when what is inside is personal.
+TEXT_CONTENT = {'.md', '.json', '.html', '.htm', '.rtf', '.eml', '.xml', '.vcf'}
+IMAGE_CONTENT = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff'}
+CONTENT_PATH = (r'/[^\n\r\"\'<>，,；;]*?\.(?:' + '|'.join(sorted(e[1:] for e in TEXT_CONTENT | IMAGE_CONTENT))
+                + r')(?![\w.])')
+CONTENT_REASON = ('LOCAL_PRIVACY_REQUIRED：{name} 的内容里有疑似个人薪酬或证件信息，不能直接读取。'
+                  '确实需要读取时，请用户回复“放行”；否则请改用表格或文档走网关脱敏。')
+DUMPERS = {'cat', 'head', 'tail', 'less', 'more', 'strings', 'sed', 'awk', 'grep', 'rg'}
+PATTERN_FIRST = {'sed', 'awk', 'grep', 'rg'}      # their first plain argument is a script or pattern
+HEREDOC = r'<<-?[ \t]*([\'"]?)(\w+)\1([^\n]*)\n[\s\S]*?\n[ \t]*\2(?!\w)'
+OCR_SCRIPT = ('import sys; sys.path.insert(0, sys.argv[1])\n'
+              'from privacy_data_agent.local_ocr import _get_ocr_engine\n'
+              'result = _get_ocr_engine()(open(sys.argv[2], "rb").read())\n'
+              'print("\\n".join(result.txts or []))\n')
+
+
+def image_text(path):
+    """Local OCR with the installed engine; raises when the picture could not be checked."""
+    base = Path(__file__).resolve().parent
+    version = re.search(r"^VERSION = '([\d.]+)'", (base / 'safe_files.py').read_text(), re.M).group(1)
+    done = subprocess.run([privacy_python(), '-I', '-B', '-c', OCR_SCRIPT, str(base / 'runtime' / ('v' + version) / 'src'),
+                           str(path)], capture_output=True, text=True, timeout=45)
+    if done.returncode:
+        raise ValueError('CONTENT_CHECK_FAILED')
+    return done.stdout
+
+
+def content_is_personal(path):
+    """Identifiers or named pay records inside a file; a picture that cannot be checked counts as personal."""
+    path = Path(path)
+    try:
+        if path.suffix.lower() in IMAGE_CONTENT:
+            text = image_text(path)
+            # OCR returns one cell per line, so a payroll screenshot is a name column next to a pay column.
+            if (re.search(r'姓名|工号', text) and re.search(_PERSON_FACT, text)
+                    and len(re.findall(r'\d{3,}', text)) >= 3):
+                return True
+        else:
+            with path.open('rb') as stream:
+                text = stream.read(1_000_000).decode('utf-8', 'ignore')
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('content_pii', Path(__file__).with_name('pii_identifiers.py'))
+        finder = importlib.util.module_from_spec(spec); spec.loader.exec_module(finder)
+        kinds = [kind for _, _, kind, _ in finder.find(text)]
+        return ('id_number' in kinds or 'bank_account' in kinds or kinds.count('phone') >= 3
+                or personal_records(text) > 0)
+    except Exception:
+        return path.suffix.lower() in IMAGE_CONTENT
+
+
+def file_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def dumped_files(command, cwd):
+    """Files handed to a printing command. Only its own arguments count: code, here-documents and
+    patterns elsewhere in the line are not file names, and must never be expanded as wildcards."""
+    folder = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd()
+    segments = [[]]
+    for line in re.sub(HEREDOC, r'\3', command).replace('\\\n', ' ').split('\n'):
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:          # part of a quoted block spanning lines: it is text, not a command
+            tokens = []
+        redirect = False
+        for token in tokens:
+            if token and set(token) <= set(';&|()'):
+                segments.append([]); redirect = False
+            elif token and set(token) <= set('<>&'):
+                redirect = '>' in token
+            elif redirect:
+                redirect = False
+            else:
+                segments[-1].append(token)
+        segments.append([])
+    for words in segments:
+        while words and (words[0] in {'rtk', 'sudo', 'command', 'bypass', 'time'} or re.match(r'\w+=', words[0])):
+            words = words[1:]
+        if not words:
+            continue
+        name, rest = os.path.basename(words[0]), words[1:]
+        if name == 'cd' and rest:
+            folder = os.path.normpath(os.path.join(folder, os.path.expanduser(rest[0])))
+            continue
+        if name not in DUMPERS and name != 'read':
+            continue
+        operands = [word for word in rest if not word.startswith('-')]
+        if name in PATTERN_FIRST and not {'-e', '-f'} & set(rest):
+            operands = operands[1:]
+        for word in operands:
+            target = os.path.normpath(os.path.join(folder, os.path.expanduser(word)))
+            matches = glob.glob(target)[:200] if re.search(r'[*?\[]', word) and not os.path.exists(target) else [target]
+            yield from (match for match in matches if os.path.isfile(match))
+
+
+def held_content(tool, args, value, cwd):
+    """The first file this call would show whose contents have not been released."""
+    if not isinstance(args, dict):
+        return None
+    if tool in {'Read', 'view_image', 'functions.view_image'}:
+        raw = args.get('file_path', args.get('path'))
+        paths = [canonical_path(raw, cwd)] if isinstance(raw, str) and raw else []
+    elif tool in SHELL_TOOLS:
+        command = args.get('command', args.get('cmd'))
+        workdir = args.get('workdir')
+        if isinstance(workdir, str) and workdir and isinstance(cwd, str):
+            cwd = os.path.join(cwd, os.path.expanduser(workdir))
+        paths = list(dumped_files(command, cwd)) if isinstance(command, str) else []
+    else:
+        return None
+    for path in paths:
+        if Path(path).suffix.lower() not in TEXT_CONTENT | IMAGE_CONTENT or not os.path.isfile(path):
+            continue
+        if generated_output_matches(Path(path), value):
+            continue
+        if value.get('content_released', {}).get(os.path.realpath(path)) == file_digest(path):
+            continue
+        if content_is_personal(path):
+            return path
+    return None
+
+
+def release_content(prompt, previous):
+    """"放行" covers the files just refused and those named beside it, at their present bytes."""
+    released = dict(previous.get('content_released', {}))
+    if says_release(prompt):
+        named = [unquote(m.group()) for m in re.finditer(CONTENT_PATH, request_text(prompt), re.I)]
+        for path in [*previous.get('content_held', []), *named]:
+            if os.path.isfile(path):
+                released[os.path.realpath(path)] = file_digest(path)
+    return released
 
 
 def orca_paste_attachment(path):
@@ -244,6 +419,10 @@ def absolute_paths(prompt, cwd):
 
     def resolve(match):
         if any(start < match.end() and match.start() < end for start, end in known): return match.group()
+        # "## name.xlsx: /path" labels an attachment; resolving the label would count the file twice.
+        if (match.string[:match.start()].rsplit('\n', 1)[-1].lstrip().startswith('#')
+                and re.match(r'[^\n/]{0,80}?[:：]\s*/', match.string[match.start():])):
+            return match.group()
         raw = (match.group(1) or re.sub(r'\\(.)', r'\1', match.group(2)))
         for name in dict.fromkeys([raw, re.sub(r'^[^\x00-\x7f]+', '', raw)]):
             path = os.path.expanduser(name.lstrip('@'))
@@ -285,16 +464,21 @@ def instructions(prompt):
     return text + ' 不需要脱敏' if release_request(text) else text
 
 
+# Everything a release sentence may contain besides "放行" and file paths. The list is closed:
+# a negation, a question or somebody else's words leave a word over, and nothing opens.
+RELEASE_FILLER = (r'(?:\x00|\[input\]|\s|帮我|我|请|好|嗯|OK|确认|同意|可以|直接|那|就|先|把|将|本次|本轮|这次|这|那些|该|上述|以上|所有|指定|'
+                  r'和|与|及|跟|以及|、|excel|word|pdf|csv|\d|[一二两三四五六七八九十]|个|些|份|张|的|全部|都|均|文件|表格|表|数据|简历|附件|输入|已|经|吧|了)')
+RELEASE_TAIL = r'(?:(?:后|并|然后)?(?:帮忙)?(?:读取|分析|处理|汇总|查看|看)(?:一下)?)'
+RELEASE_STATEMENT = (RELEASE_FILLER + r'*放行(?:' + RELEASE_FILLER + r'|' + RELEASE_TAIL + r')*')
+
+
 def release_request(text):
-    text = re.sub(PATH_PATTERN, ' [input] ', request_text(text), flags=re.I).removesuffix(' 不需要脱敏').strip(' ，,。.!！\n（）()')
+    text = re.sub(PATH_PATTERN, '\x00', request_text(text), flags=re.I).removesuffix(' 不需要脱敏')
     if re.search(r'是否|要不要|需不需要|如果|假如|禁止|不要|不准|请勿|未放行|不放行|除了|除开|除外|例外|以外|之外', text):
         return False
-    target = (r'(?:(?:这|上述|以上)?\s*(?:\d+|[一二两三四五六七八九十])\s*(?:个|份)|这(?:些|份|个|几份|几个)|本次(?:指定)?|上述|以上|该|所有)?'
-              r'(?:的)?(?:文件|表格|数据|简历|输入)?')
-    statement = (r'(?:请)?(?:已)?' + target + r'(?:\s*\[input\])*\s*(?:全部|都)?(?:直接)?放行'
-                 r'(?:这些|这份|本次|指定|文件|表格|数据|简历|输入|\s|\[input\])*')
-    return any(re.fullmatch(statement, clause.strip(' （）()'))
-               for clause in re.split(r'[，,。；;\n]', text))
+    text = re.sub(r'(\x00|\[input\])\s*[：:]', r'\1 ', text)
+    return any(len(clause) <= 80 and re.fullmatch(RELEASE_STATEMENT, clause.strip(' .'), re.I)
+               for clause in re.split(r'[，,。；;！!\n（）()【】]', text))
 
 
 
@@ -306,7 +490,7 @@ EXCEPTION_WORDS = r'除了|除开|除外|例外|以外|之外'
 TRAILING_RELEASE = (r'\s*[”"」）)]?\s*(?:(?:这|那)?(?:(?:\d+|[两二三四五六七八九十])(?:个|份)|个|份|些|几个|几份)|该)?'
                     r'(?:的)?(?:文件|表格|表)?\s*(?:都|全部|均)?\s*(?:可以|请)?(?:直接)?'
                     r'(?:放行|(?:' + NO_PRIVACY + r'))(?:吧|了)?'
-                    r'(?:\s*(?:请)?(?:直接)?(?:读取|分析|处理)[^，,。；;\n]{0,12})?\s*')
+                    r'(?:\s*(?:请)?(?:帮我|帮忙|然后)?(?:直接)?(?:读取|分析|处理|看)[^，,。；;\n]{0,12})?\s*')
 
 
 def hedged_authorization(prompt):
@@ -327,6 +511,72 @@ def hedged_authorization(prompt):
                     or re.search(r'吗|[？?]|的话|时才|才可以|才能|才放行', clause_after)):
                 return True
     return False
+
+
+def says_release(prompt):
+    '''Only an affirmative "放行" opens an original; no other wording does.'''
+    # A screenshot or web page named beside "放行" is a path like any other.
+    prompt = re.sub(r'[\'"‘“]?/[^\n\r\"\'<>，,；;]*?\.(?:png|jpe?g|webp|bmp|tiff?|rtf|eml|html?|xml|vcf)(?![\w.])[\'"’”]?',
+                    ' ', prompt, flags=re.I)
+    if hedged_authorization(prompt):
+        return False
+    if release_request(prompt):
+        return True
+    text = request_text(prompt)
+    for match in re.finditer(PATH_PATTERN, text, re.I):
+        clause = re.split(r'[\n，,；;。]', text[match.end():])[0]
+        if '放行' in clause and re.fullmatch(TRAILING_RELEASE, clause, re.I):
+            return True
+    return False
+
+
+# "放行。另外看下 B": what follows these words is a new request, not part of the release.
+ANOTHER_REQUEST = r'另外|此外|另有|另一|顺便|还有'
+ANONYMIZE_ASK = r'(?:脱敏|匿名化)(?!工具|网关|程序|代码|功能|规则|插件)|anonymi[sz]e'
+
+
+def asks_anonymizing(prompt):
+    return bool(re.search(ANONYMIZE_ASK, re.sub(CONFIRMED, ' ', instructions(prompt), flags=re.I), re.I))
+
+
+def released_beside(prompt):
+    '''Files that carry "放行" in their own clause.'''
+    text, found, stop = request_text(prompt), set(), r'[\n，,；;。！!]'
+    for match in re.finditer(PATH_PATTERN, text, re.I):
+        before = re.split(stop, text[:match.start()])[-1]
+        after = re.split(stop, text[match.end():])[0]
+        if (release_request(before + '\x00' + after)
+                or '放行' in after and re.fullmatch(TRAILING_RELEASE, after, re.I)):
+            found.add(os.path.abspath(unquote(match.group())))
+    return found
+
+
+def split_new_request(prompt):
+    '''("放行。", "另外看下 /b.xlsx") when a release comes before a newly introduced file.'''
+    masked = re.sub(PATH_PATTERN, lambda m: ' ' * len(m.group()), prompt, flags=re.I)
+    for found in re.finditer(ANOTHER_REQUEST, masked):
+        head, tail = prompt[:found.start()], prompt[found.start():]
+        if (says_release(head) and not re.search(PATH_PATTERN, head, re.I)
+                and re.search(PATH_PATTERN, tail, re.I)):
+            return head, tail
+    return None
+
+
+def next_scope(prompt, previous):
+    '''task_scope, then close whatever the wording did not actually release.'''
+    parts = split_new_request(prompt)
+    if parts:
+        before = next_scope(parts[0], previous)
+        value = next_scope(parts[1], before)
+        inputs = {item['path']: item for item in before.get('inputs', []) if item.get('role') in {'safe', 'template'}}
+        inputs.update({item['path']: item for item in value.get('inputs', [])})
+        return dict(value, inputs=list(inputs.values()))
+    value = task_scope(prompt, previous)
+    if not says_release(prompt):
+        return hold_release(value, previous)
+    if asks_anonymizing(prompt):
+        return hold_release(value, previous, released_beside(prompt))
+    return value
 
 
 WHOLE_TASK_RELEASE = (r'(?:本次|这次)(?:指定|已指定)?(?:的)?(?:这些|这几份|全部)?(?:文件|表格|数据|输入)?'
@@ -671,6 +921,20 @@ def task_scope(prompt, previous):
             'pending_role': role(text) if not matches else 'unknown'}
 
 
+def hold_release(value, previous, allowed=frozenset()):
+    '''Keep closed every original this message would have opened, except those in `allowed`.'''
+    opened = {item['path'] for item in previous.get('inputs', []) if item.get('role') in {'safe', 'template'}}
+    inputs, held = [], False
+    for item in value.get('inputs', []):
+        if item.get('role') in {'safe', 'template'} and item['path'] not in opened | set(allowed):
+            item = {'path': item['path'], 'role': 'sensitive', 'ready': False}
+            held = True
+        inputs.append(item)
+    if not held:
+        return value
+    return dict(value, inputs=inputs, required=True, implicit_pending=False)
+
+
 def save_state(marker, value):
     marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(marker.parent, 0o700)
@@ -721,7 +985,7 @@ def blocked_reason(value, paths):
         return RULE
     failed = set(value.get('failed_inputs', []))
     names = '、'.join(sorted(Path(p).name + ('（网关处理失败）' if p in failed else '（未放行）') for p in paths))
-    return RULE + '\n当前未放开的文件：' + names + '。要生成结果请换一个新文件名；需要直接读取时，单独一行写“完整路径 放行”。'
+    return RULE + '\n当前未放开的文件：' + names + '。要生成结果请换一个新文件名；需要直接读取时，请用户回复“放行”。'
 
 
 def deny(reason=RULE):
@@ -2069,8 +2333,12 @@ def _hook(event, state):
                 prompt = re.sub(PATH_PATTERN, lambda m: ' ' if os.path.abspath(unquote(m.group())) in own else m.group(),
                                 prompt, flags=re.I)
         carried = set(previous.get('protected_inputs', [])) | unreleased_originals(previous)
-        value = dict(previous) if follow_up else task_scope(prompt, previous)
+        value = dict(previous) if follow_up else next_scope(prompt, previous)
         if previous.get('runs'): value['runs'] = previous['runs']
+        released = release_content(prompt, previous)
+        if released: value['content_released'] = released
+        if previous.get('content_held') and not says_release(prompt): value['content_held'] = previous['content_held']
+        else: value.pop('content_held', None)
         expected = set(previous.get('expected_results', [])) | requested
         if expected: value['expected_results'] = sorted(expected)
         if generated: value['generated_outputs'] = generated
@@ -2112,10 +2380,16 @@ def _hook(event, state):
         args = event.get('tool_input', {})
         if tool in NO_FILE_TOOLS:
             return {}   # none of these reads local files
+        if kind == 'PreToolUse':
+            held = held_content(tool, args, value, event.get('cwd'))
+            if held:
+                value['content_held'] = sorted(set(value.get('content_held', [])) | {held})
+                save_state(marker, value)
+                return deny(CONTENT_REASON.format(name=Path(held).name))
         if kind == 'PreToolUse' and tool not in TOOLS and references_protected_original(
                 tool, args, value, event.get('cwd')):
             if value.get('confirmation_required') or any(v['role'] == 'unknown' for v in value.get('inputs', [])):
-                return deny('INPUT_ROLE_REQUIRED：请只确认待读取文件是空白模板、无需脱敏／已脱敏数据，还是敏感原始输入。')
+                return deny('INPUT_ROLE_REQUIRED：请用户确认待读取文件：不需要脱敏就回复“放行”，否则走网关脱敏。')
             return deny(blocked_reason(value, maintenance_originals(value)))
         if tool == 'Read' and isinstance(args, dict) and own_tool_output(event, args.get('file_path', args.get('path'))):
             return {}

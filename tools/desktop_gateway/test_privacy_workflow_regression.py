@@ -77,7 +77,7 @@ def test_release_one_path_preserves_other_failure(flow):
 @pytest.mark.parametrize('text', ['接下来分析这份文件', '继续分析', '把本次结果生成报告', '导出刚才的结果'])
 def test_authorization_survives_followup_without_becoming_global(flow, text):
     _, files, _, prompt, read, _, value = flow
-    prompt('不脱敏，直接读取 ' + str(files[0]))
+    prompt('放行，直接读取 ' + str(files[0]))
     prompt(text)
     assert value()['inputs'] and not denied(read(files[0]))
     assert denied(read(files[1]))

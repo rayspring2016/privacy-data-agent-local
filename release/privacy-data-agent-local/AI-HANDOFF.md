@@ -145,3 +145,32 @@ Never package local state, configuration, mappings, credentials or business data
   645 passed, and 52 subtests passed; no failures or skips.
 - The prior 1.4.1 ZIP and its metadata remain immutable. No business originals,
   mappings or production identity data were packaged.
+
+## Gateway 1.4.10 · 2027-01-01 (deployed)
+
+- Only "放行" opens an original (`says_release`, `next_scope` in `desktop_hook.py`). A file the
+  same message asks to anonymize, or one introduced after "另外／顺便／还有", stays closed.
+- Isolated acceptance: engine 644 passed, 7 skipped (native recalculation not
+  enabled); gateway 901 passed plus 52 subtests.
+- Installed with `tools/deploy_gateway.py deploy`; backup
+  `backups/gateway-20270101-133551-1798781751496459000`. Synthetic probes of the installed Hook
+  passed for both clients; the broker reports 1.4.10. The user then tested it and reported no problems.
+- Not packaged, not committed, not pushed.
+- Open from the 2027-01-01 review: pasted salary text is not blocked; png/jpg/md/json
+  and similar are readable without release; data rows can compete as XLSX headers; a lone
+  "放行" line inside a forwarded chat still counts as a release.
+
+## Gateway 1.4.11 · 2027-01-01 (deployed)
+
+- Pasted named pay/appraisal records are stopped (`personal_records`); a "放行" line sends them.
+- Images and text formats are content-checked before `Read`, `view_image` and `cat`-like commands
+  (`held_content`); XLSX rows made mostly of figures no longer rival the header (`data_like`).
+- `/sample/`, `/template/` and `/ocr_benchmark_*/` are now ignored by git.
+- Isolated acceptance: engine 644 passed, 7 skipped; gateway 945 passed plus 52 subtests.
+  Replaying 268 past user messages stopped none.
+- Installed; backup of 1.4.10 is `backups/gateway-20270101-135436-1798782876988627000`. A same-day fix
+  (same version number) stopped the shell check from expanding wildcards found in code or heredocs.
+- Open, verified with synthetic data: with two tables stacked in one sheet and the upper header chosen,
+  a kept column shows the lower table's names unmasked and without a warning.
+- Still open: the gateway and broker run on the development `.venv`; pictures pasted straight into a
+  chat cannot be checked; a lone "放行" line in a forwarded chat still counts.

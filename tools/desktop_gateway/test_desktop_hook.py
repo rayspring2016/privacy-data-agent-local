@@ -136,7 +136,7 @@ class ScopedExemptionTests(unittest.TestCase):
 
     def test_failed_batch_accepts_explicit_four_file_exemption(self):
         self.gateway_failure(self.paths[1])
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         self.assertFalse(self.value()['failed'])
         self.assertEqual(len(self.value()['inputs']), 4)
         self.assertTrue(all(v['role'] == 'safe' for v in self.value()['inputs']))
@@ -145,12 +145,12 @@ class ScopedExemptionTests(unittest.TestCase):
     def test_batch_confirmation_preserves_outputs(self):
         output = self.root / 'merged.xlsx'
         self.prompt('先脱敏读取员工原始数据：' + '\n'.join(map(str, self.paths)) + '\n输出 ' + str(output))
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         self.assertEqual(self.value()['outputs'], [str(output)])
 
     def test_exemption_does_not_allow_a_fifth_file(self):
         self.gateway_failure(self.paths[1])
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         extra = self.root / 'other.xlsx'
         extra.write_text('synthetic fixture')
         self.assertFalse(self.allowed(self.read(extra)))
@@ -166,7 +166,7 @@ class ScopedExemptionTests(unittest.TestCase):
     def test_explicit_path_exemption_preserves_other_protected_inputs(self):
         self.gateway_failure(self.paths[0])
         self.gateway_failure(self.paths[1])
-        self.prompt('不需要脱敏，直接读取 ' + str(self.paths[0]))
+        self.prompt('放行，直接读取 ' + str(self.paths[0]))
         self.assertEqual(len(self.value()['inputs']), 4)
         self.assertTrue(self.value()['failed'])
         self.assertTrue(self.allowed(self.read(self.paths[0])))
@@ -174,7 +174,7 @@ class ScopedExemptionTests(unittest.TestCase):
 
     def test_wrong_count_does_not_exempt_batch(self):
         self.gateway_failure(self.paths[1])
-        self.prompt('这3份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这3份Excel放行，直接读取并合并。')
         self.assertTrue(self.value()['failed'])
         self.assertFalse(self.allowed(self.read(self.paths[1])))
 
@@ -303,12 +303,12 @@ class ScopedExemptionTests(unittest.TestCase):
         self.assertFalse(self.allowed(self.read(self.paths[1])))
 
     def test_fully_released_batch_runs_commands_directly(self):
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         self.assertEqual(self.call('PreToolUse', tool_name='Bash', tool_input={'command': 'python3 merge.py'}), {})
         self.assertEqual(self.call('PostToolUse', tool_name='Bash'), {})
 
     def test_changed_approved_file_is_not_read(self):
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         self.paths[0].write_text('changed synthetic fixture')
         self.assertFalse(self.allowed(self.read(self.paths[0])))
 
@@ -318,7 +318,7 @@ class ScopedExemptionTests(unittest.TestCase):
         self.assertTrue(self.value()['failed'])
 
     def test_private_paths_stay_blocked_after_batch_exemption(self):
-        self.prompt('这4份Excel不需要脱敏，直接读取并合并。')
+        self.prompt('这4份Excel放行，直接读取并合并。')
         self.assertFalse(self.allowed(self.read(gate.PRIVATE_ROOT / 'private.xlsx')))
 
 

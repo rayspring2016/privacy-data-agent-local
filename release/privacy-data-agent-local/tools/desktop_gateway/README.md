@@ -4,6 +4,23 @@ These files preserve the Hook and broker changes used by the existing macOS depl
 
 Run Hook tests with HOOK_PATH pointing to the installed desktop_hook.py. A copied reference directory alone cannot run the sandbox integration test. The generic application installer does not enable or trust these Hooks.
 
+## Gateway 1.4.11 · engine 1.16.0
+
+A message that ties a named person to pay or appraisal figures is stopped; general pay questions
+pass, and a line saying "放行" sends it anyway. Images and text formats outside the business suffixes
+are checked locally before `Read`, `view_image` or `cat`-like commands show them, and held when they
+carry identifiers or named pay records (an image that cannot be checked is held). A later row made
+mostly of figures no longer competes as an XLSX header. Both detectors favour precision: they are a
+backstop, not a guarantee. Cases live in `test_gateway_1411.py`.
+
+## Gateway 1.4.10 · engine 1.16.0
+
+Only an affirmative "放行" opens an original, typed after the upload or beside the path. "不脱敏",
+"已脱敏" and "空白模板" no longer open files: questions, negations and reported speech containing
+them did. The release sentence is a closed vocabulary (`RELEASE_STATEMENT`), so an unknown word
+keeps the file closed. A file the same message asks to anonymize stays closed, and a file introduced
+after "另外／顺便／还有" does not share the earlier release. Column rules and the pasted-text prompt check are unchanged.
+
 ## Gateway 1.4.9 · engine 1.16.0
 
 Hook decisions must hold under the system Python (3.9): `test_gateway_hook_interpreter.py`

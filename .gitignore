@@ -17,3 +17,7 @@ build/
 release/*.egg-info/
 release/*.zip
 release/privacy-data-agent-local/src/
+# local samples and benchmarks stay off the public remote
+/sample/
+/template/
+/ocr_benchmark_*/

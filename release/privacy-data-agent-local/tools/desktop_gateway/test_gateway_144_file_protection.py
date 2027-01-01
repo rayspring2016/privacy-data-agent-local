@@ -245,7 +245,7 @@ def test_a_release_sentence_that_names_a_file_does_not_cover_later_ones(gate):
 def test_a_release_meant_for_several_files_still_covers_them(gate):
     module, work = gate
     a, b = work / 'salary.xlsx', work / 'neighbour.xlsx'
-    say(gate, f'这两个文件不需要脱敏。直接读取 {a} 和 {b}')
+    say(gate, f'这两个文件放行。直接读取 {a} 和 {b}')
     assert shell(gate, f'head {a}') == {} and shell(gate, f'head {b}') == {}
 
 
@@ -267,8 +267,8 @@ def two_pending(gate):
 
 
 @pytest.mark.parametrize('words', [
-    '这两个文件放行', '这两个文件不需要脱敏', '两个都不脱敏,直接读', '都不脱敏', '这两份放行',
-    '{a} {b} 放行', '{a}、{b} 这两份放行', '{a} 和 {b} 都放行', '{a} 和 {b} 不需要脱敏'])
+    '这两个文件放行', '这两个文件放行', '两个都放行,直接读', '都放行', '这两份放行',
+    '{a} {b} 放行', '{a}、{b} 这两份放行', '{a} 和 {b} 都放行', '{a} 和 {b} 放行'])
 def test_natural_release_wording_lifts_the_refusal(gate, words):
     a, b = two_pending(gate)
     say(gate, words.format(a=a, b=b))

@@ -1,6 +1,7 @@
 """Find field rows before anonymization; never export titles or sheet names."""
 
 import json
+import re
 import subprocess
 
 
@@ -41,6 +42,14 @@ LABEL_LIMIT = 20      # longer cells and sentences are content, not field names
 
 def label_cell(text):
     return len(text) <= LABEL_LIMIT and '。' not in text
+
+
+NUMBER = re.compile(r'-?\d[\d,]*(?:\.\d+)?%?')
+
+
+def data_like(headers):
+    filled = [h for h in headers if h]
+    return sum(bool(NUMBER.fullmatch(h)) for h in filled) * 5 >= len(filled) * 2
 
 
 def column_name(number):
@@ -157,7 +166,9 @@ def workbook_tables(workbook, known_header, selection=None):
                 count, hits = widths[index], recognized(index)
                 # Rows below the first wide row only compete when every cell still looks like a field name.
                 if (hits and (count >= 2 or len(used) == 1)
-                        and (plausible(index) or broad(index) and all(map(label_cell, headers)))):
+                        and (plausible(index) or broad(index) and all(map(label_cell, headers))
+                             # The row right under a group title may still be the header (years as column names).
+                             and (not data_like(headers) or rival_above(index) == index - 1))):
                     candidates.append(((hits, count), index, headers))
             missing = not candidates
             if missing:

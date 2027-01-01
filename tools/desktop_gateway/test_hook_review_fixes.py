@@ -97,7 +97,7 @@ def test_question_condition_and_negation_are_not_approval(flow, message):
     assert denied(read(a)), 'Question, condition or negation became a file release'
 
 
-@pytest.mark.parametrize('release', ['不需要脱敏','放行'])
+@pytest.mark.parametrize('release', ['放行','放行'])
 def test_explicit_post_path_release_is_honored_for_employee_table(flow, release):
     g, state, a, b, code, event, prompt, read, bash = flow
     prompt(f'这份员工表 {a} {release}，直接读取')
@@ -112,7 +112,7 @@ def test_control_default_original_is_denied(flow):
 
 def test_control_prefix_release_does_not_release_other_file(flow):
     g, state, a, b, code, event, prompt, read, bash = flow
-    prompt(f'不需要脱敏，直接读取 {a}')
+    prompt(f'放行，直接读取 {a}')
     assert not denied(read(a))
     assert denied(read(b))
 
@@ -159,7 +159,7 @@ def test_gateway_failure_event_remains_blocked(flow):
     assert denied(read(a))
 
 
-@pytest.mark.parametrize('release', ['放行', '不需要脱敏', '不要脱敏'])
+@pytest.mark.parametrize('release', ['放行', '放行', '放行'])
 def test_post_path_file_release_never_releases_a_second_file(flow, release):
     g, state, a, b, code, event, prompt, read, bash = flow
     prompt(f'这份员工表 {a} {release}，同时读取客户表 {b}')
@@ -176,7 +176,7 @@ def test_git_metadata_shortcut_runs_with_original_read_isolation(flow):
     assert '--maintenance-exec' in updated.get('command', '')
 
 
-@pytest.mark.parametrize('release', ['该文件不需要脱敏', '这份文件放行'])
+@pytest.mark.parametrize('release', ['该文件放行', '这份文件放行'])
 def test_release_before_clause_with_explicit_business_label_is_honored(flow, release):
     g, state, a, b, code, event, prompt, read, bash = flow
     prompt(f'{release}，读取并分析员工原始数据表 {a}。请使用 Read 工具读取，只回复校验标记，不进行其他操作。')

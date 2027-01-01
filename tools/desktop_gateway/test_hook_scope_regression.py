@@ -58,7 +58,7 @@ def test_resume_release_clears_only_selected_failure(flow, release):
 ])
 def test_named_followup_keeps_existing_release_not_new_file(flow, followup):
     a, b, out, prompt, read, failed, bash, value = flow
-    prompt(f'{a} 不需要脱敏，直接读取')
+    prompt(f'{a} 放行，直接读取')
     assert not denied(read(a))
     prompt(followup.format(a=a, b=b))
     assert not denied(read(a))
@@ -109,7 +109,7 @@ def test_release_does_not_repin_changed_file_on_named_followup(flow):
 def test_whole_task_release_never_releases_later_input(flow):
     a, b, out, prompt, read, failed, bash, value = flow
     prompt(f'先脱敏读取 {a}'); failed(a)
-    prompt('本次不脱敏，直接读取')
+    prompt('本次放行，直接读取')
     assert not denied(read(a))
     prompt(f'继续读取 {b}')
     assert denied(read(b))
@@ -208,7 +208,7 @@ def test_only_current_session_tool_output_is_readable(flow, tmp_path):
 
 
 @pytest.mark.parametrize('template', [
-    '{a} 不需要脱敏，直接读取并汇总，另存为 {out}',
+    '{a} 放行，直接读取并汇总，另存为 {out}',
     '读取 {a}（已放行），生成 {out}',
 ])
 def test_release_survives_output_path(flow, template):
@@ -318,7 +318,7 @@ def test_editing_an_approved_code_file_does_not_break_the_task(flow, tmp_path):
 
 def test_released_business_file_is_still_pinned_after_it_changes(flow, tmp_path):
     a, b, out, prompt, read, failed, bash, value = flow
-    prompt(f'{a} 不需要脱敏，直接读取')
+    prompt(f'{a} 放行，直接读取')
     assert not denied(read(a))
     a.write_text('changed after approval')
     assert denied(read(a))                                 # pinning stays for business files
@@ -356,9 +356,9 @@ def two_pending(flow):
 
 
 @pytest.mark.parametrize('text', [
-    '本次先不脱敏吧',
-    '本次这些文件不用脱敏，直接读取',
-    '本次不脱敏，直接读取并汇总',
+    '本次先放行吧',
+    '本次这些文件放行，直接读取',
+    '本次放行，直接读取并汇总',
 ])
 def test_whole_task_release_in_natural_wording_releases_all_pending(two_pending, text):
     a, b, prompt, read, value = two_pending
@@ -387,7 +387,7 @@ def test_non_release_followups_keep_lock(two_pending, text):
 
 def test_release_of_one_named_file_does_not_release_the_other(two_pending):
     a, b, prompt, read, value = two_pending
-    prompt(f'{a} 不用脱敏，直接读取')
+    prompt(f'{a} 放行，直接读取')
     assert not denied(read(a))
     assert denied(read(b))
 
