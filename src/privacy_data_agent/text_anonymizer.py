@@ -117,6 +117,51 @@ _SEGMENT_RE = re.compile(r"[一-龥]{2,4}")
 _INLINE_BUSINESS_TERM_PREFIXES = ("任务",)
 
 
+# ── 三字名补全 ────────────────────────────────────────────────────────
+# 最短优先会把“张测甲本月…”只遮成两个字。只有第三个字后面明显是新的词时才补上。
+_FUNCTION_CHARS = frozenset("的了和与或在是已将被把对向给从也都又还就才说请等并及未不没让由")
+_FOLLOW_WORDS = (
+    "本月", "本周", "本季", "本年", "本次", "今天", "昨天", "明天", "今年", "去年", "近期", "目前", "现在", "刚刚",
+    "负责", "提交", "提出", "主持", "参加", "参与", "担任", "接手", "协助", "汇报", "表示", "反馈", "申请", "确认",
+    "完成", "加入", "加薪", "调薪", "晋升", "离职", "入职", "转正", "请假", "出差", "绩效", "工资", "薪资", "合同",
+    "经理", "主管", "总监", "专员", "主任", "同学", "老师", "先生", "女士", "团队", "部门",
+)
+
+
+def _third_char_belongs(text: str, i: int) -> bool:
+    """text[i:i+2] already reads as a name; is text[i+2] still part of it?"""
+    third = text[i + 2 : i + 3]
+    if not third or not "一" <= third <= "龥" or third in _FUNCTION_CHARS or text.startswith(_FOLLOW_WORDS, i + 2):
+        return False
+    if text.startswith(_FOLLOW_WORDS, i + 3):
+        return True
+    # 句中的“对应时间”“向左对齐”不能因为后面是标点就多吃一个字：没有人事词时，要求从句首或标点后开始。
+    after = text[i + 3 : i + 4]
+    return (not i or not text[i - 1].isalnum()) and (not after or not "一" <= after <= "龥" or after in _FUNCTION_CHARS)
+
+
+# ── 容易撞普通词的姓（程、于、高、方…）────────────────────────────────
+# 内嵌扫描整体跳过它们；只在“句首或标点后 + 三个字 + 明确的人事动作”时认作姓名。
+_GUARDED_CUE = re.compile(
+    r"(?:已经?)?(?:提交|负责|入职|离职|主持|汇报|担任|接手|协助|表示|反馈|申请|确认|转正|请假)"
+    r"|本[月周季年]|的(?:合同|绩效|薪|工资|考核|试用|离职|入职|调薪|岗位)|同学|老师|经理|主管|总监"
+)
+_NOT_GIVEN = frozenset("的了和或与是在将已未不没被把从给向对也都又还就才并及等员者部组处科室司会方项类率额数款费案量值期位们该各每此其可能应需请让由为至到")
+_NOT_NAME_PREFIXES = frozenset((
+    "程序 程度 高度 高级 高效 高管 高层 高质 高温 高峰 高频 方案 方法 方式 方向 方面 方便 于是 于此 万元 万人 万一 "
+    "付款 付费 段落 武汉 单位 单独 平台 平均 安全 安排 全部 全员 金额 金融 关于 关系 相关 解决 解释 公司 公共 边界 "
+    "印章 书面 包括 展示 展开 严格 纪要 党委 温度 石油 强化 强制 向上 连续 司机 步骤 习惯 路径 盛大 费用 终端 终止"
+).split())
+
+
+def _guarded_name(text: str, i: int) -> str | None:
+    name = text[i : i + 3]
+    if (len(name) < 3 or (i and text[i - 1].isalnum()) or not re.fullmatch(r"[一-龥]{3}", name)
+            or name[:2] in _NOT_NAME_PREFIXES or set(name[1:]) & _NOT_GIVEN or not _GUARDED_CUE.match(text, i + 3)):
+        return None
+    return name
+
+
 CHINESE_NAME_RE = re.compile(r"^[一-龥]{2,4}$")
 DOCUMENT_LABEL_WORDS = frozenset(
     {
@@ -192,7 +237,10 @@ def _entity_spans(text: str) -> list[tuple[int, int, EntityType, str]]:
     if len(stripped) > 4:
         i = 0
         while i < len(text):
-            if text[i] in _INLINE_SINGLE_SURNAMES:
+            if text[i] in _INLINE_ANCHOR_EXCLUDE and text[i] in SURNAME_SET and (guarded := _guarded_name(text, i)):
+                candidates.append((i, i + 3, EntityType.EMPLOYEE, guarded))
+                i += 3
+            elif text[i] in _INLINE_SINGLE_SURNAMES:
                 if i >= 1 and text[i - 1 : i + 1] in _INLINE_LEFT_CONTEXT_EXCLUDE:
                     i += 1
                     continue
@@ -211,6 +259,8 @@ def _entity_spans(text: str) -> list[tuple[int, int, EntityType, str]]:
                         and not any(name.endswith(s) for s in _NAME_TITLE_SUFFIXES)
                     ):
                         continue
+                    if name_len == 2 and _third_char_belongs(text, i):
+                        name = text[i : i + 3]
                     candidates.append((i, i + len(name), EntityType.EMPLOYEE, name))
                     i += len(name)
                     matched = True

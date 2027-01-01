@@ -738,6 +738,33 @@ def requested_results(prompt):
     return found
 
 
+# A request about people's or business data is a data task even when it names no file ("数据在当前文件夹").
+DATA_TOPICS = (r'工资|薪资|薪酬|奖金|绩效|员工|人员|考勤|社保|公积金|客户(?!端)|候选人|离职|入职|简历|回款|'
+               r'表格|台账|花名册|名册|名单|(?:这些|这几[个张份]|里的|下的|中的)表(?![示达现明单面情])|excel|xlsx|csv')
+DATA_ACTIONS = (READ_ACTION + r'|统计|汇总|合并|整理|对比|比对|核对|计算|算一?[下算]|看看|看一下|查一?[下查]|'
+                r'做.{0,6}(?:分析|报告|透视|图)|测算|盘点')
+# Talk about the program, or about how such work is done in general, opens no data task.
+CODE_TALK = r'代码|单测|测试用例|网关|重构|仓库|分支|报错|(?<![A-Za-z])(?:hook|bug|git|commit)(?![A-Za-z])'
+GENERAL_QUESTION = r'(?:应该|一般|通常)(?:怎么|如何)|什么是|是什么意思'
+
+
+def data_session(prompt, previous, value):
+    '''Whether files nobody named beside this work must stay closed to scripts as well. It lasts until code work.'''
+    text = instructions(prompt)
+    matches = list(re.finditer(PATH_PATTERN, request_text(prompt), re.I))
+    if maintenance_request(text, matches):
+        return False
+    code = re.search(CODE_TALK, text, re.I)
+    if (not code and not re.search(GENERAL_QUESTION, text) and re.search(DATA_ACTIONS, text, re.I)
+            and re.search(DATA_TOPICS, text, re.I)):
+        return True
+    if any(Path(item['path']).suffix.lower() in BUSINESS_SUFFIXES - {'.txt'} for item in value.get('inputs', [])):
+        return True
+    if code or independent_code_request(text, matches):
+        return False
+    return bool(previous.get('data_session'))
+
+
 def task_scope(prompt, previous):
     if continuation(prompt) and not re.search(SAFE, prompt, re.I):
         return dict(previous)
@@ -1338,7 +1365,7 @@ def freeze_input(path, cache, identity=None, digest=None):
 
 SANDBOX_START_FAILED = ('LOCAL_PRIVACY_SANDBOX_START_FAILED：隔离环境未能启动，命令没有执行。'
                         '请通过客户端原生审批（require_escalated）重试同一条原命令；不得移除文件隔离。')
-EXIT_NOTE = '（提示：命令在隔离环境中运行并返回 {code}；该环境不能访问私密目录、未放行原件和网络。）'
+EXIT_NOTE = '（提示：命令在隔离环境中运行并返回 {code}；该环境不能访问私密目录、未放行原件、未点名的业务文件和网络。）'
 
 
 def run_isolated(safe, policy_path, command, env, cwd, temporary):
@@ -1569,7 +1596,8 @@ def run_maintenance(marker, command, revision, cwd):
         # A second hard link would be an undenied name for the same bytes.
         if os.path.isfile(original) and os.stat(original).st_nlink != 1:
             raise ValueError('UNSAFE_PROTECTED_INPUT')
-    denied = sandbox_deny_paths([*private_roots(), marker.parent, *originals])
+    nearby = nearby_unopened_files(value, work) if value.get('data_session') else []
+    denied = sandbox_deny_paths([*private_roots(), marker.parent, *originals, *nearby])
     with tempfile.TemporaryDirectory(prefix='aim-', dir='/private/tmp') as temporary:
         # Default-readable areas stay readable; allowRead stays empty because it would override denyRead.
         writable = [temporary] + ([] if re.search(r'[*?\[\]]', work) else [work])
@@ -1582,7 +1610,7 @@ def run_maintenance(marker, command, revision, cwd):
     return returncode
 
 
-ISOLATION_HINT = '提示：受控环境不能读取私密目录和未放行原件，也没有网络。批准文件请直接写绝对路径（会自动替换为批准的快照）。'
+ISOLATION_HINT = '提示：受控环境不能读取私密目录、未放行原件和未点名的业务文件，也没有网络。批准文件请直接写绝对路径（会自动替换为批准的快照）。'
 NATIVE_APPROVAL_HINT = '提示：外层权限不足。请通过客户端原生审批（require_escalated）重试同一条受控命令；内层文件隔离保持开启，不得关闭。'
 
 CODE_SUFFIXES = {'.py', '.js', '.mjs', '.ts', '.sh', '.toml', '.yaml', '.yml', '.cfg', '.ini', '.md', '.html', '.css'}
@@ -1822,6 +1850,31 @@ def referenced_files(tool, args, cwd):
                     yield match
 
 
+def reads_only_open_files(tool, args, value, cwd):
+    '''One plain reader of approved files or this task's own results: nothing else can come out of it.'''
+    command = args.get('command', args.get('cmd'))
+    if tool not in SHELL_TOOLS or SHELL_META.search(command):
+        return False
+    try:
+        name, *rest = shlex.split(command)
+    except ValueError:
+        return False
+    if name == 'sed' and len(rest) == 3 and rest[0] == '-n' and re.fullmatch(r'\d+(?:,\d+)?p', rest[1]):
+        rest = rest[2:]
+    elif name not in READER_FLAGS:
+        return False
+    elif name in {'head', 'tail'} and len(rest) > 2 and rest[0] in {'-n', '-c'} and re.fullmatch(r'\+?\d+', rest[1]):
+        rest = rest[2:]
+    files = [word for word in rest if not (word.startswith('-') and re.fullmatch(READER_FLAGS.get(name, r'(?!)'), word))]
+    unopened, bases = unopened_checker(value, cwd), working_directories(args, cwd)
+    def readable(word):
+        found = [path for path in path_candidates(word, bases) if os.path.isfile(path)]
+        return bool(found) and all(
+            not os.path.islink(path) and os.stat(path).st_nlink == 1
+            and Path(path).suffix.lower() in BUSINESS_SUFFIXES - {'.txt'} and not unopened(path) for path in found)
+    return bool(files) and all(not word.startswith('-') and readable(word) for word in files)
+
+
 def unopened_checker(value, cwd):
     '''Tells whether an existing spreadsheet or document is one nobody named or approved for this task.'''
     spelled = lambda paths: {os.path.realpath(p).casefold() for p in paths}
@@ -1849,11 +1902,15 @@ def unopened_business_file(tool, args, value, cwd):
     return next((path for path in referenced_files(tool, args, cwd) if unopened(path)), None)
 
 
-def nearby_unopened_files(value, cwd, limit=4000, most=200):
+# The whole policy travels on the command line, which macOS caps; about 200 KB of denied paths no longer starts.
+DENIED_PATH_BYTES = 110_000
+
+
+def nearby_unopened_files(value, cwd, limit=300_000):
     '''Unapproved documents beside the inputs and in the working directory, for the OS to refuse as well.
 
     A script can find files without naming them, so naming checks alone do not cover these. The list is capped
-    because the whole policy travels on the command line; inputs' folders and newer files come first.'''
+    by the size of its paths; inputs' folders and newer files come first.'''
     unopened, found, seen = unopened_checker(value, cwd), {}, 0
     beside = {os.path.dirname(item['path']) for item in value.get('inputs', [])}
     roots = [*[(folder, False, 0) for folder in sorted(beside)], *([(cwd, True, 1)] if cwd else [])]
@@ -1867,7 +1924,13 @@ def nearby_unopened_files(value, cwd, limit=4000, most=200):
                     found[path] = (rank, -os.stat(path).st_mtime)
             if seen >= limit:
                 break
-    return sorted(found, key=found.get)[:most]
+    kept, size = [], 0
+    for path in sorted(found, key=found.get):
+        size += len(os.fsencode(path))
+        if size > DENIED_PATH_BYTES:
+            break
+        kept.append(path)
+    return kept
 
 
 def runs_unconfined_code(tool, args):
@@ -2346,7 +2409,8 @@ def _hook(event, state):
         if hold: value['paste_hold'] = sorted(hold)
         if previous.get('native_approval_hint'): value['native_approval_hint'] = True
         # Files newer than the start of the data task count as its outputs; follow-ups keep that start.
-        ongoing = previous.get('required') or previous.get('inputs')
+        value['data_session'] = data_session(prompt, previous, value)
+        ongoing = previous.get('required') or previous.get('inputs') or previous.get('data_session')
         value['task_started'] = ongoing and previous.get('task_started') or time.time()
         value['protected_inputs'] = sorted((carried | unreleased_originals(value)) - released_originals(value))
         value['turn_id'] = event.get('turn_id')
@@ -2363,7 +2427,9 @@ def _hook(event, state):
         guidance = [RULE, USAGE, LOCAL_RULE] if changed and value['required'] else []
         # Codex cannot nest the isolation inside its own sandbox, and drops approval flags added by a hook.
         if (event.get('turn_id') and '/.claude/' not in str(event.get('transcript_path', ''))
-                and maintenance_originals(value) and not value.get('native_approval_hint')):
+                and not value.get('native_approval_hint')
+                and (maintenance_originals(value)
+                     or value['data_session'] and nearby_unopened_files(value, event.get('cwd')))):
             value['native_approval_hint'] = True
             save_state(marker, value)
             guidance.append(NATIVE_APPROVAL_PROMPT)
@@ -2407,7 +2473,7 @@ def _hook(event, state):
                 if generated_output_matches(Path(path), value): known.add(path)
                 if path not in known and not releasable_paste(path, value.get('paste_hold', [])):
                     value.setdefault('inputs', []).append({'path': path, 'role': 'sensitive', 'ready': False})
-                    value['required'] = True
+                    value['required'] = value['data_session'] = True
                     save_state(marker, value)
         guarded = value['required'] or value.get('failed') or any(v['role'] in {'unknown', 'safe', 'template'} for v in value.get('inputs', []))
         if tool in TOOLS:
@@ -2481,7 +2547,8 @@ def _hook(event, state):
                 return block(event)
             return {}
         closed = maintenance_originals(value)
-        if not guarded and not closed:
+        watching = value.get('data_session')
+        if not guarded and not closed and not watching:
             return {}
         cwd = event.get('cwd')
         unreadable = lambda path: deny(UNOPENED_REASON.format(name=Path(path).name))
@@ -2491,23 +2558,32 @@ def _hook(event, state):
         if tool in SHELL_TOOLS:
             command = args.get('command', args.get('cmd')) if isinstance(args, dict) else None
             if not isinstance(command, str):
-                return block(event)
+                return block(event) if guarded or closed else {}
             if command.strip() in {'true', ':'} or harmless_command(command):
                 return {}
             inspection = static_code_inspection(tool, args, value, cwd)
             if inspection and shlex.split(command)[0] != 'git':
                 return {}
-            if guarded and not inspection:
+            if (guarded or watching) and not inspection:
                 if found := unopened_business_file(tool, args, value, cwd):
                     return unreadable(found)
-                if changed_approved_input(tool, args, value, cwd):
+                if guarded and changed_approved_input(tool, args, value, cwd):
                     return deny('APPROVED_INPUT_CHANGED：放行后文件内容已变化，请重新放行或脱敏。')
             if not closed:
-                return {}      # nothing to keep away from this command, so it runs as written
+                work = cwd
+                if isinstance(work, str) and isinstance(args.get('workdir'), str) and args['workdir']:
+                    work = os.path.join(work, os.path.expanduser(args['workdir']))
+                # A script finds files without naming them, so unnamed documents nearby need the OS to refuse them.
+                if (not watching or inspection or reads_only_open_files(tool, args, value, cwd)
+                        or not nearby_unopened_files(value, work)):
+                    return {}  # nothing to keep away from this command, so it runs as written
             if guarded and scoped_files(value):
                 return scoped_rewrite(event, tool, args, value, marker)
             return maintenance_rewrite(event, tool, args, value, marker)
         if not guarded:
+            if watching and (found := unopened_business_file(tool, args, value, cwd)
+                             or searches_unopened_table(tool, args, value, cwd)):
+                return unreadable(found)
             return {}
         if download_controls_only(tool, args):
             return {}

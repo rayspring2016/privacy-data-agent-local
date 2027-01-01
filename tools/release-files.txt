@@ -77,6 +77,8 @@ tools/desktop_gateway/test_gateway_1412.py
 tools/desktop_gateway/test_gateway_1413.py
 tools/desktop_gateway/test_gateway_1414.py
 tools/desktop_gateway/test_gateway_1415.py
+tools/desktop_gateway/test_gateway_1416.py
+tools/desktop_gateway/test_gateway_1417.py
 tools/desktop_gateway/test_gateway_143_regressions.py
 tools/desktop_gateway/test_gateway_144_file_protection.py
 tools/desktop_gateway/test_gateway_146_generated_files.py

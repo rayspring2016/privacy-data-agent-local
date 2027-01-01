@@ -22,7 +22,7 @@ def gate(tmp_path, monkeypatch):
     for folder in (work, home):
         folder.mkdir()
     monkeypatch.setenv('HOME', str(home))
-    monkeypatch.setattr(module, 'STATE', root / 'private' / 'hook-sessions')
+    monkeypatch.setattr(module, 'STATE', root / 'private' / 'gateway' / 'hook-sessions')
     monkeypatch.setattr(module, 'DISPLAY_MARKER', root / 'private' / 'display.json')
     (work / 'tool.py').write_text('VALUE = 1\n')
     for name in ['salary.xlsx', 'neighbour.xlsx']:
@@ -104,8 +104,9 @@ def test_released_file_leaves_the_conversation_normal(gate):
     say(gate, f'{original} 放行')
     for name in TOOLS_WITHOUT_FILES:
         assert use(gate, name, query='synthetic') == {}, name
-    for command in ['python3 tool.py', 'git status', f'head {original}', 'echo done > note.md']:
-        assert shell(gate, command) == {}, command
+    assert shell(gate, f'head {original}') == {} and shell(gate, 'git status') == {}   # prints names only
+    for command in ['python3 tool.py', 'echo done > note.md']:
+        assert runner(shell(gate, command)) == 'scoped', command     # neighbour.xlsx was never named
     assert use(gate, 'Write', file_path=str(work / 'note.md'), content='x') == {}
     assert use(gate, 'mcp__node_repl__js', code='1 + 1') == {}
     assert denied(shell(gate, 'head neighbour.xlsx'))
@@ -203,7 +204,8 @@ def test_a_folder_full_of_documents_cannot_stop_the_sandbox_from_starting(gate, 
         (work / f'历史员工花名册-第{i:04d}期-人力资源部.xlsx').write_bytes(b'x')
     original, _ = desensitised(gate)
     marker = module.STATE / (hashlib.sha256(b's').hexdigest() + '.json')
-    assert len(module.nearby_unopened_files(state_of(gate), str(work))) == 200
+    listed = module.nearby_unopened_files(state_of(gate), str(work))
+    assert 500 < len(listed) and sum(len(path.encode()) for path in listed) <= module.DENIED_PATH_BYTES
     assert module.run_scoped(marker, 'echo started', state_of(gate)['revision'], str(work)) == 0, capfd.readouterr().err
 
 
@@ -334,7 +336,10 @@ def test_reading_and_copying_a_released_original_still_works(gate, command):
     module, work = gate
     (work / 'data.csv').write_text('a,b\n')
     say(gate, f'{work / "data.csv"} 放行')
-    assert shell(gate, command) == {}
+    result = shell(gate, command)
+    assert not denied(result) and (result == {} or runner(result) == 'scoped')
+    marker = module.STATE / (hashlib.sha256(b's').hexdigest() + '.json')
+    assert module.run_scoped(marker, command, state_of(gate)['revision'], str(work)) == 0     # real sandbox
 
 
 def test_files_on_separate_lines_are_released_together_only_when_the_words_say_so(gate):

@@ -506,6 +506,14 @@ def _normalize_column_name(column_name: str) -> str:
     return re.sub(r"(?<=[一-龥])\s+(?=[一-龥])", "", str(column_name)).strip().lower()
 
 
+# 结尾是人的角色或称呼的列。“上级”这类两字词在 COLUMN_HINTS 里只认开头，“直属上级”会漏。
+_PERSON_ROLE_RE = re.compile(
+    r"(?:上级|下级|主管|面试官|导师|师傅|销售员|业务员|leader|(?<!客)(?<!商)户名|开户人)$"
+    r"|^(?:员工|人员|中文|真实|本人)?名字$"
+)
+_NOT_A_PERSON_RE = re.compile(r"是否|有无|级别|类型|类别")
+
+
 def _looks_like_person_column(normalized_column_name: str) -> bool:
     if any(excluded in normalized_column_name for excluded in NON_PERSON_REN_COLUMNS):
         return False
@@ -513,6 +521,9 @@ def _looks_like_person_column(normalized_column_name: str) -> bool:
         "leader", "sdr", "核算商务", "核算主管", "核算区总", "国内b端销售",
         "国际业务销售", "会员成功", "会员ka",
     } or normalized_column_name.endswith(("销售经理", "区域经理")):
+        return True
+    role = _bare_header(normalized_column_name)
+    if _PERSON_ROLE_RE.search(role) and not _NOT_A_PERSON_RE.search(role):
         return True
     return re.search(r"人(?:\s*\d+)?$", normalized_column_name) is not None
 

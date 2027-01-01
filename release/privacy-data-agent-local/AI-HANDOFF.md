@@ -231,3 +231,17 @@ Never package local state, configuration, mappings, credentials or business data
 - Gateway 988 passed plus 52 subtests; engine 644 passed, 7 skipped. 3000 random tables with
   repeated headers, no leak. 31 real sheets: 31 processed (23 with 1.4.13), no name in opened cells.
 - Two identity columns with different values on one row can still ask for review.
+
+## Gateway 1.4.16 · 2027-01-01
+
+- Data tasks (`data_session` in `desktop_hook.py`) isolate shell commands while unnamed documents sit beside
+  the work, and maintenance isolation denies them too. Code talk ends the data task.
+- `nearby_unopened_files` walks up to 300k files and caps the list by path bytes (`DENIED_PATH_BYTES`);
+  about 200 KB of denied paths makes the sandbox fail to start with E2BIG.
+- Review list of open findings (hook, name masking, export, restore): `docs/qa-review-20270101.md`, local only.
+
+## Engine 1.16.1 and gateway 1.4.17 · 2027-01-01
+
+- Name masking only: role headers (`_PERSON_ROLE_RE`), CSV remark backfill, guarded surnames and three-character
+  names in running text (`text_anonymizer.py`), same-document backfill, `person_like` for column names,
+  birth and staff-number headers, title rows above a CSV header.

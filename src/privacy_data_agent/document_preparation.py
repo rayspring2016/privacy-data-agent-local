@@ -164,6 +164,11 @@ def prepare_document_text(content, suffix, rules=None, seed_mapping=None, mask_s
         for original in known:
             for match in re.finditer(re.escape(original), text):
                 candidates.append((*match.span(), None, original))
+    # A name recognised once in this document is replaced everywhere it appears.
+    mentioned = {original for _, _, kind, original in candidates
+                 if kind == EntityType.EMPLOYEE and len(original) >= 2 and not TOKEN.search(original)}
+    for original in mentioned:
+        candidates += [(*match.span(), EntityType.EMPLOYEE, original) for match in re.finditer(re.escape(original), text)]
     for term in rules['terms']:
         for match in re.finditer(re.escape(term), text):
             candidates.append((*match.span(), EntityType.CUSTOMER, term))

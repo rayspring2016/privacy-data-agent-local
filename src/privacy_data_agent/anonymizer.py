@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+import hashlib
 import re
 
 import pandas as pd
@@ -166,10 +167,41 @@ def anonymize_dataframe(
                 masked = mask_cell_text(value, state, salary=salary)
                 if masked != value:
                     output.at[row_index, column] = masked
+    _mask_known_names(output, state)
     output.columns = [mask_cell_text(column, state, deep=False) if isinstance(column, str) else column
                       for column in output.columns]
 
     return AnonymizeResult(dataframe=output, mapping=state.to_mapping_file(), review_items=state.review_items)
+
+
+def _mask_known_names(output: pd.DataFrame, state: AnonymizerState) -> None:
+    """A person named in a name column is also replaced where remarks mention them."""
+    tokens: dict[str, set[str]] = {}
+    for entry in state.entries:
+        if (entry.entity_type == EntityType.EMPLOYEE and looks_like_short_chinese_person_name(entry.original)
+                and (entry.entity_type, entry.original, entry.identity_key) in state.current_entry_keys):
+            tokens.setdefault(entry.original, set()).add(entry.token)
+    if not tokens:
+        return
+    names = re.compile(r"PDA_(?:REVIEW_)?[0-9A-F]{16}|"
+                       + "|".join(map(re.escape, sorted(tokens, key=len, reverse=True))))
+
+    def replace(match):
+        found = tokens.get(match.group(0))
+        if found is None:
+            return match.group(0)
+        if len(found) == 1:
+            return next(iter(found))
+        # Namesakes: a mention cannot be attributed to one of them.
+        key = "mention:" + hashlib.sha256(match.group(0).encode()).hexdigest()
+        return state.token_for(EntityType.EMPLOYEE, match.group(0), identity_key=key)
+
+    for column in output.columns:
+        for row_index, value in output[column].items():
+            if isinstance(value, str):
+                masked = names.sub(replace, value)
+                if masked != value:
+                    output.at[row_index, column] = masked
 
 
 def _new_token(used_tokens: set[str], review: bool = False) -> str:

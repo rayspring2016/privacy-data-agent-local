@@ -24,7 +24,7 @@ import zipfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
-ENGINE = ROOT / 'runtime' / 'v1.16.0'
+ENGINE = ROOT / 'runtime' / 'v1.16.1'
 sys.path.insert(0, str(ENGINE / 'src'))
 if str(ROOT) not in sys.path: sys.path.insert(1, str(ROOT))
 import pii_identifiers
@@ -37,7 +37,7 @@ UnifiedIdentityStore = importlib.reload(identity_store).UnifiedIdentityStore
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.person_identity import is_identity_placeholder
 
-VERSION = '1.16.0'
+VERSION = '1.16.1'
 DEFAULT_STATE = Path.home() / '.local' / 'share' / 'ai-file-privacy'
 # Keep the default page size in the hot-reloadable safety module so a long-lived
 # MCP broker picks up the token-saving bound on its next call.
@@ -240,11 +240,32 @@ _CHOICE = re.compile(r'是|否|有|无|男|女|[ABCDS][+-]?|优秀?|良好?|中|
                      r'苏州|上海|北京|深圳|[PMTL]\d{1,2}(?:-\d)?|Q[1-4]|H[12]|第?[一二三四1-4]季度|合计|小计|总计|平均|[-—/]+|True|False')
 # Columns that identify a person by number stay hidden whatever their cells look like.
 _IDENTIFYING_HEADER = re.compile(r'号|编码|账户|账号|银行卡|证件|身份证|护照|电话|手机|邮箱|微信|QQ|(?<![A-Za-z])id(?![A-Za-z])|code|'
-                                 r'出生|生日|birth|地址|住址|籍贯|户籍', re.I)
+                                 r'出生|生日|birth|地址|住址|籍贯|户籍|(?<![A-Za-z])(?:dob|no)(?![A-Za-z])|'
+                                 r'(?:staff|emp(?:loyee)?)[ _]*(?:no|num)', re.I)
 _DEPARTMENT_LIKE = re.compile(r'[一-龥A-Za-z]{2,}(?:部|中心|事业部|团队|组|公司|集团|院)(?![门类])')
 _PERSON_LIKE = re.compile(r'(?!周期|周末|高温|高管|高级|高薪|任务|任职|任期|程度|苏州|黄金|何时|董事|叶子|林业|方案)'
                           r'[王李张刘陈杨黄赵吴周徐孙朱胡郭林何高罗郑梁谢宋唐韩冯邓曹彭曾肖萧董袁潘蒋蔡杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范'
                           r'廖贾夏韦邹孟熊秦邱薛侯顾郝龚邵戴][一-龥]{1,2}')
+
+
+# Further surnames. Many of them also start ordinary column names (“金额”“时间”), so words that
+# read as business terms are not taken for names.
+_MORE_PERSON = re.compile(
+    r'(?:马|于|许|傅|余|石|方|江|白|金|田|史|毛|康|尹|黎|易|常|武|乔|贺|赖|文|庞|万|段|汤|孔|钱|龙|严|温|童|倪|安|纪|费|颜|宁|'
+    r'季|盛|牛|霍|曲|陶|雷|蓝|席|单|祝|向|古|毕|俞|邢|伍|殷|葛|鲁|莫|付|关|包|穆|凌|欧|聂|翁|章|涂|虞|柯|卞|靳|苗|冷|岳|'
+    r'戚|舒|明|甘|解|柳|连|艾|齐|郁|翟|闵|晏|左|卓|冉|屠|卜|刁|华|鲍|牟|岑|芮|荣|阮|匡|吉|佟|权|祁|庄|冼|强)[一-龥]{1,2}')
+_BUSINESS_CHARS = frozenset('额数率费款间期案式型类态况注项部组级岗职薪补贴奖扣税量值计价表号码编别位')
+_BUSINESS_WORDS = re.compile(
+    r'时长|应发|应付|应收|万元|全年|全勤|安全|安排|关系|关联|文件|明细|费用|成本|成长|完成|能力|解决|通讯|方向|常用|权重|单据|单独|'
+    r'连续|向上|向下|解释|包干|包含|终端|段落|华东|华北|华南|华中|江苏|宁波|常州|武汉|齐套|白班|田野|金融|龙虎|文化|文档|'
+    r'明天|明年|毕业|付现|关键|章节|曲线|舒适|易耗|强制|古典|左右|卓越|吉祥|康复|汤补|雷达|蓝领|冷热|季度|季末|季初|温度|温馨|包装|包车|石化|石油|解约|单休|纪律|安置|安保|毛利|毛重|金牌|金库|金卡|龙头|白领|白天|白名单|许可|方法|方面|方差|付出|连锁|钱包|严重|严格|易错|易用|关账|江北|江南|文员|文秘|马上|于是|余下|史料|安徽|江西|吉林|甘肃|宁夏|石家庄|温州|金华|关闭|华为|吉利')
+
+
+def person_like(text):
+    """Whether these words alone could be somebody's name."""
+    if _PERSON_LIKE.fullmatch(text):
+        return True
+    return bool(_MORE_PERSON.fullmatch(text) and not set(text[1:]) & _BUSINESS_CHARS and not _BUSINESS_WORDS.search(text))
 
 
 def open_value(value, known=frozenset()):
@@ -269,7 +290,7 @@ def open_department(value, people=frozenset()):
     text = str(value).strip()
     if not text:
         return ''
-    person = _PERSON_LIKE.fullmatch(text) and not re.search(r'[部组处科室院]$|中心$', text)
+    person = person_like(text) and not re.search(r'[部组处科室院]$|中心$', text)
     if len(text) > 60 or person or pii_identifiers.find(text) or any(name in text for name in people):
         return HIDDEN
     return text
@@ -293,7 +314,7 @@ def open_label(header, known=frozenset(), departments=False):
     """A column name the model may see: never one that could be a person or a department."""
     text = str(header).strip()
     if (not text or len(text) > 40 or text.startswith('__') or pii_identifiers.find(text, deep=True)
-            or not departments and _DEPARTMENT_LIKE.search(text) or _PERSON_LIKE.fullmatch(text)
+            or not departments and _DEPARTMENT_LIKE.search(text) or person_like(text)
             or any(name == text or len(name) >= 3 and name in text for name in known)):
         return None
     return text
@@ -865,8 +886,16 @@ def prepare(source, state=DEFAULT_STATE, policy=None, document_rules_path=None, 
     tables, table_info, skipped_sheets = [], [], 0
     if source.suffix.lower() == '.csv':
         # pandas silently renames duplicate headers ("项目" -> "项目.1"); check the raw header row.
-        raw_headers = next(csv.reader(io.StringIO(snapshot.decode('utf-8-sig'), newline='')), [])
-        frame = pd.read_csv(io.BytesIO(snapshot), dtype=str, keep_default_na=False)
+        records = list(csv.reader(io.StringIO(snapshot.decode('utf-8-sig'), newline='')))
+        # A title above the header would become the header, and the real header and numbers would be data.
+        skip = next((i for i, record in enumerate(records[:10]) if sum(bool(cell.strip()) for cell in record) >= 2), 0)
+        content = snapshot
+        if skip:
+            buffer = io.StringIO()
+            csv.writer(buffer).writerows(records[skip:])
+            content = buffer.getvalue().encode('utf-8')
+        raw_headers = records[skip] if records else []
+        frame = pd.read_csv(io.BytesIO(content), dtype=str, keep_default_na=False)
         named = [h.strip() for h in raw_headers]
         if len({h for h in named if h}) != len([h for h in named if h]):
             if len(named) != len(frame.columns):
