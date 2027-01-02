@@ -2498,9 +2498,17 @@ def _hook(event, state):
                         and gateway_error_code(event) in BENIGN_READ_ERRORS):
                     pass   # a bad page/argument request reached no data; it must not lock the whole task
                 elif result.get('isError') or tool.endswith('prepare_file') and result.get('status') != 'prepared':
-                    failures.add(origin or '*')
+                    # Keep preparation failure diagnostics without revoking an explicit release.
+                    code = gateway_error_code(event)
+                    if tool.endswith('prepare_file') and origin:
+                        value.setdefault('prepare_failures', {})[origin] = code or 'LOCAL_PRIVACY_CHECK_FAILED'
+                    released = any(item.get('path') == origin and item.get('role') in {'safe', 'template'}
+                                   for item in value.get('inputs', []))
+                    if not released:
+                        failures.add(origin or '*')
                 elif tool.endswith('prepare_file'):
                     failures.discard(origin)
+                    value.get('prepare_failures', {}).pop(origin, None)
                     ids = result.get('artifact_ids', [])
                     value.setdefault('artifacts', {}).update({name: origin for name in ids})
                 elif tool.endswith('read_prepared') and result.get('status') == 'sanitized':
