@@ -32,6 +32,11 @@ def _text(value) -> str:
     return str(value).strip()
 
 
+def _comparable_name(name: str) -> str:
+    """“张 三”与“张三”是同一写法。"""
+    return re.sub(r"\s+", "", name).casefold()
+
+
 class EmployeeIdentityResolver:
     """工号/邮箱建基准，姓名及部门仅在基准唯一匹配时关联。"""
 
@@ -181,6 +186,18 @@ class EmployeeIdentityResolver:
                     "请核对当前记录与冲突来源的工号、员工邮箱或证件号，确认属于同一人员后修正原表；"
                     "若原表无误，请核查人员基准。"
                 )
+            if by_email is not None and by_id is None and by_number is None and name_values:
+                # Only the email links this row to a known person. A different name may be a shared
+                # mailbox, so stop; a rename is accepted when the employee ID also matches.
+                known = {_comparable_name(name) for name, _ in by_email.aliases if name}
+                if known and _comparable_name(next(iter(name_values.values()))) not in known:
+                    position = self._location(row_index, [*name_values, *emails], location)
+                    source = self.anchor_locations.get(("邮箱", email), "已登记的人员基准（统一编号库或历史匹配文件）")
+                    raise IdentityReviewError(
+                        f"待核验：{position}，同一邮箱对应不同姓名，禁止自动合并。冲突来源：邮箱：{source}。"
+                        "若是多人共用邮箱，请改用各自的员工邮箱或补充工号并清空共用邮箱；"
+                        "若是同一人改名，请先导入含工号和邮箱的记录，再用工号关联新姓名。"
+                    )
             if person is None:
                 person = EmployeeIdentity(key=uuid4().hex, employee_id=employee_id)
                 self.people.append(person)

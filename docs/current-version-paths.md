@@ -4,10 +4,10 @@
 
 ## 实际生效
 
-- 引擎版本：`1.16.2`
-- 引擎运行目录：`~/.local/share/ai-file-privacy-app/runtime/v1.16.2`
+- 引擎版本：`1.16.3`
+- 引擎运行目录：`~/.local/share/ai-file-privacy-app/runtime/v1.16.3`
 - 引擎版本定义：`~/.local/share/ai-file-privacy-app/safe_files.py`
-- 网关版本：`1.4.18`
+- 网关版本：`1.4.19`
 - 网关程序：`~/.local/share/ai-file-privacy-app/desktop_privacy.py`
 - Hook 程序：`~/.local/share/ai-file-privacy-app/desktop_hook.py`
 - Codex MCP 配置：`~/.codex/config.toml`

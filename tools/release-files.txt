@@ -99,6 +99,7 @@ tools/desktop_gateway/test_identity_store_diagnostics.py
 tools/desktop_gateway/test_kept_identity.py
 tools/desktop_gateway/test_local_restore.py
 tools/desktop_gateway/test_output_response.py
+tools/desktop_gateway/test_pdf_release_ocr_regression.py
 tools/desktop_gateway/test_pii_identifiers.py
 tools/desktop_gateway/test_policy_required.py
 tools/desktop_gateway/test_privacy_hook_config.py

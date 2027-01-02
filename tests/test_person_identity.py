@@ -680,3 +680,56 @@ def test_customer_literal_in_formula_uses_same_token_without_changing_function(r
     token = out.active["A2"].value
     assert out.active["B2"].value == f'=COUNTIF(A:A,"{token}")'
     assert out.active["B2"].data_type == "f"
+
+
+def test_same_email_with_two_names_stops_in_one_table(registry):
+    with pytest.raises(ValueError) as exc:
+        anonymize_upload("people.csv", "姓名,邮箱\n王五,share@example.com\n赵六,SHARE@example.com\n".encode(),
+                         consistent_ids=True, allow_unverified_people=True)
+    message = str(exc.value)
+    assert "同一邮箱对应不同姓名" in message
+    assert "第 2 条数据（A、B 列）" in message
+    assert "第 1 条数据（B 列）" in message
+    assert not any(value in message for value in ["王五", "赵六", "share@example.com"])
+    assert not registry.exists()
+
+
+@pytest.mark.parametrize("row", ["赵六,,one@example.com,销售部", "赵六,000124,one@example.com,销售部"])
+def test_same_email_with_another_name_stops_across_files(registry, row):
+    run(["王五,,one@example.com,销售部"])
+    before = registry.read_bytes()
+    with pytest.raises(ValueError, match="同一邮箱对应不同姓名"):
+        run([row])
+    assert registry.read_bytes() == before
+
+
+def test_rename_confirmed_by_employee_id_is_then_accepted_by_email(registry):
+    first = run(["张三,000123,one@example.com,销售部"])
+    renamed = run(["张小三,000123,one@example.com,销售部"])
+    email_only = run(["张小三,,one@example.com,销售部"])
+    assert first[0][0] == renamed[0][0] == email_only[0][0]
+
+
+def test_spacing_inside_a_name_is_not_an_email_conflict(registry):
+    first = run(["张三,,one@example.com,销售部"])
+    assert run(["张 三,,one@example.com,销售部"])[0][0] == first[0][0]
+
+
+@pytest.mark.parametrize("header", ["电子邮箱", "邮箱地址"])
+@pytest.mark.parametrize("suffix", ["csv", "xlsx"])
+def test_more_email_headers_separate_people_with_the_same_name(registry, header, suffix):
+    master = run(["张三,,one@example.com,销售部", "张三,,two@example.com,销售部"])
+    rows = [["姓名", header], ["张三", "two@example.com"], ["张三", "one@example.com"]]
+    if suffix == "csv":
+        content = "\n".join(",".join(row) for row in rows).encode()
+    else:
+        book = Workbook()
+        for row in rows:
+            book.active.append(row)
+        stream = BytesIO()
+        book.save(stream)
+        content = stream.getvalue()
+    result = anonymize_upload(f"people.{suffix}", content, consistent_ids=True)
+    sheet = load_workbook(BytesIO(result["anonymized_xlsx"])).active
+    assert [sheet["A2"].value, sheet["A3"].value] == [master[1][0], master[0][0]]
+    assert sheet["B2"].value.startswith("PDA_")

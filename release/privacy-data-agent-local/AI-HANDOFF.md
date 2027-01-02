@@ -246,6 +246,13 @@ Never package local state, configuration, mappings, credentials or business data
   names in running text (`text_anonymizer.py`), same-document backfill, `person_like` for column names,
   birth and staff-number headers, title rows above a CSV header.
 
+## Engine 1.16.3 · 2027-01-02
+
+- `person_identity.py`: a row linked to a known person only by email must carry a name already recorded for that
+  person, otherwise it stops. Renames go through a row whose employee ID also matches.
+- `EMPLOYEE_EMAIL_HEADERS` also accepts 电子邮箱 and 邮箱地址.
+- Gateway 1.4.19 points at the new engine and names the new conflict in its hint. Restart running MCP brokers.
+
 ## Engine 1.16.2 · 2027-01-01
 
 - `word_charts.py`: chart workbooks and chart caches in DOCX are masked and restored with the body text. Other

@@ -360,7 +360,7 @@ EMPLOYEE_ID_HEADERS = frozenset({
 })
 EMPLOYEE_EMAIL_HEADERS = frozenset({
     "邮箱", "电子邮件", "员工邮箱", "员工电子邮件", "公司邮箱", "工作邮箱",
-    "企业邮箱", "办公邮箱", "email", "e-mail", "employee_email", "staff_email", "work_email",
+    "企业邮箱", "办公邮箱", "电子邮箱", "邮箱地址", "email", "e-mail", "employee_email", "staff_email", "work_email",
 })
 
 

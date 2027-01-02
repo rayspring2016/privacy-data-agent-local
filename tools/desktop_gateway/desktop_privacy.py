@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from desktop_hook import hook
 import safe_files as safe
-GATEWAY_VERSION = '1.4.18'
+GATEWAY_VERSION = '1.4.19'
 _SAFE_MTIME = Path(safe.__file__).stat().st_mtime_ns
 
 ERROR = 'LOCAL_PRIVACY_BLOCKED: 本地脱敏或完整性检查未通过；禁止改用其他工具读取原件。'
@@ -61,7 +61,7 @@ HINTS = {
     'INVALID_COLUMN_RULES': (' 列规则写法有误：每个选择器只能有 header、letter、index 之一；sheet 可省略，填写时必须是非空的工作表名文字；'
                              'mask/keep/identity 至少指定一列，同一列不能重复指定。'),
     'COLUMN_NOT_FOUND': ' 指定的列不存在：请核对表头与工作表名（须与文件完全一致），只有一个工作表时可省略 sheet。',
-    'IDENTITY_REVIEW_REQUIRED': (' 表内人员信息互相矛盾，已停止：常见原因是同一工号对应不同姓名、同一邮箱或证件号对应不同工号、'
+    'IDENTITY_REVIEW_REQUIRED': (' 表内人员信息互相矛盾，已停止：常见原因是同一工号或同一邮箱对应不同姓名、同一邮箱或证件号对应不同工号、'
                                  '一个单元格写了多个姓名。请用户核对原表；更换参数重试无效。'),
     'GATEWAY_INTERNAL_ERROR': ' 这是网关程序错误，不是文件或参数问题；更换参数重试无效，请把诊断位置告知用户。',
     'COLUMN_RULES_UNRESOLVED_SENSITIVE': ' 这些列本身敏感，或内容里含姓名、电话、证件号等；请用户逐列决定 mask 或 keep，不要替用户选 keep。',

@@ -24,7 +24,7 @@ import zipfile
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
-ENGINE = ROOT / 'runtime' / 'v1.16.2'
+ENGINE = ROOT / 'runtime' / 'v1.16.3'
 sys.path.insert(0, str(ENGINE / 'src'))
 if str(ROOT) not in sys.path: sys.path.insert(1, str(ROOT))
 import pii_identifiers
@@ -37,7 +37,7 @@ UnifiedIdentityStore = importlib.reload(identity_store).UnifiedIdentityStore
 from privacy_data_agent.models import MappingFile
 from privacy_data_agent.person_identity import is_identity_placeholder
 
-VERSION = '1.16.2'
+VERSION = '1.16.3'
 DEFAULT_STATE = Path.home() / '.local' / 'share' / 'ai-file-privacy'
 # Keep the default page size in the hot-reloadable safety module so a long-lived
 # MCP broker picks up the token-saving bound on its next call.
